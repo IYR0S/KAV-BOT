@@ -34,4 +34,4 @@ jobs:
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add last_hash*.txt || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update hash" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update hash" && git pull --rebase && git push)
