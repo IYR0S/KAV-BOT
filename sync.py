@@ -1,20 +1,23 @@
 import os
 import re
+import json
 import math
 import time
-import hashlib
 import requests
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 from gtts import gTTS
 
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
-MAX_MESSAGES = 5
+INITIAL_FETCH = 5
+STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
 CHANNELS = {
+    "Moshepargod": "2/1/1/1",
+    "GbmMDm": "2/1/1/2",
     "idofootball": "2/2/1/0",
     "barcamaniail": "2/2/1/1",
     "BarcaOnlineChannel": "2/2/1/2",
@@ -115,46 +118,73 @@ def clean_text(raw_text):
     text = re.sub(r'\s+', ' ', text).strip()
     return text
 
-def sync_channel(channel_name, extension):
-    hash_file = f"last_hash_{channel_name}.txt"
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+def sync_channel(channel_name, extension, state):
     print(f"Checking channel: {channel_name} -> {extension}")
-    
+    ch_state = state.get(channel_name, {"last_post_id": 0, "next_file_num": 0})
+    last_post_id = ch_state.get("last_post_id", 0)
+    next_file_num = ch_state.get("next_file_num", 0)
+
     try:
         res = requests.get(f"https://t.me/s/{channel_name}", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
         soup = BeautifulSoup(res.text, "html.parser")
-        msgs = soup.find_all("div", class_="tgme_widget_message_text")
-        
-        if not msgs:
+        wrappers = soup.find_all("div", class_="tgme_widget_message")
+
+        if not wrappers:
             print(f"No messages found in {channel_name}.")
             return
 
-        recent = list(reversed(msgs[-MAX_MESSAGES:]))
-        cleaned_posts = []
-        
-        for m in recent:
-            text = clean_text(m.get_text(separator=" "))
+        posts = []
+        for w in wrappers:
+            data_post = w.get("data-post", "")
+            if "/" not in data_post:
+                continue
+            try:
+                post_id = int(data_post.split("/")[-1])
+            except ValueError:
+                continue
+            text_div = w.find("div", class_="tgme_widget_message_text")
+            if not text_div:
+                continue
+            text = clean_text(text_div.get_text(separator=" "))
             if text:
-                cleaned_posts.append(text)
+                posts.append((post_id, text))
 
-        current_hash = hashlib.md5("".join(cleaned_posts).encode('utf-8')).hexdigest()
-        
-        last_hash = ""
-        if os.path.exists(hash_file):
-            with open(hash_file, "r") as f:
-                last_hash = f.read().strip()
-
-        if current_hash == last_hash:
-            print(f"No new updates in {channel_name}.")
+        if not posts:
+            print(f"No readable text posts in {channel_name}.")
             return
 
-        print(f"New messages in {channel_name}! Uploading to {extension}...")
+        posts.sort(key=lambda x: x[0])
 
-        for idx, post_text in enumerate(cleaned_posts):
-            local_file = f"temp_{channel_name}_{idx}.mp3"
+        if last_post_id == 0:
+            new_posts = posts[-INITIAL_FETCH:]
+        else:
+            new_posts = [p for p in posts if p[0] > last_post_id]
+
+        if not new_posts:
+            print(f"No new posts in {channel_name} (last ID: {last_post_id}).")
+            return
+
+        print(f"Found {len(new_posts)} new post(s) in {channel_name}! Uploading to {extension}...")
+
+        for post_id, post_text in new_posts:
+            local_file = f"temp_{channel_name}_{post_id}.mp3"
             tts = gTTS(text=post_text, lang='iw')
             tts.save(local_file)
 
-            yemot_filename = f"{idx:03d}.mp3"
+            yemot_filename = f"{next_file_num:03d}.mp3"
             with open(local_file, "rb") as f:
                 resp = requests.post(
                     "https://www.call2all.co.il/ym/api/UploadFile",
@@ -165,11 +195,20 @@ def sync_channel(channel_name, extension):
                     },
                     files={"file": f}
                 )
-            print(f"  Uploaded {yemot_filename} to {extension}: {resp.json().get('responseStatus')}")
+            status = resp.json().get("responseStatus")
+            print(f"  Post #{post_id} -> {yemot_filename} in {extension}: {status}")
 
-        with open(hash_file, "w") as f:
-            f.write(current_hash)
-        print(f"Sync completed for {channel_name}!")
+            if status == "OK":
+                last_post_id = post_id
+                next_file_num += 1
+            else:
+                print(f"  Upload failed for post #{post_id}, stopping channel sync to retry later.")
+                break
+
+        state[channel_name] = {
+            "last_post_id": last_post_id,
+            "next_file_num": next_file_num
+        }
 
     except Exception as e:
         print(f"Error syncing {channel_name}: {e}")
@@ -178,8 +217,10 @@ def main():
     if should_skip_for_shabbat():
         return
 
+    state = load_state()
     for channel, ext in CHANNELS.items():
-        sync_channel(channel, ext)
+        sync_channel(channel, ext, state)
+    save_state(state)
 
 if __name__ == "__main__":
     main()
