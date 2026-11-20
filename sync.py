@@ -18,6 +18,12 @@ CHANNELS = {
     "realmadrid_il": "2/2/1/6",
     "madridismoISR": "2/2/1/7",
     "israelrealmadrid": "2/2/1/8",
+    "antony4u": "2/2/2/0",
+    "neto_sport": "2/2/2/1",
+    "OlamoShelHacadur1": "2/2/2/2",
+    "israellivegoal": "2/2/2/3",
+    "Net_Football_on_Telegram": "2/2/2/4",
+    "Kaduregeland": "2/2/2/5",
 }
 
 def sync_channel(channel_name, extension):
