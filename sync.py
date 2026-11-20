@@ -24,6 +24,10 @@ CHANNELS = {
     "israellivegoal": "2/2/2/3",
     "Net_Football_on_Telegram": "2/2/2/4",
     "Kaduregeland": "2/2/2/5",
+    "tfdchannel": "2/2/3/1",
+    "vilensikur": "2/2/3/2",
+    "HoleAlKaduregel": "2/2/3/3",
+    "sport5israel": "2/2/3/4",
 }
 
 def sync_channel(channel_name, extension):
