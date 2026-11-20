@@ -2,8 +2,8 @@ name: Sync Telegram to Yemot
 
 on:
   schedule:
-    - cron: '*/5 * * * *' # רץ אוטומטית כל 5 דקות
-  workflow_dispatch:       # מאפשר גם הפעלה ידנית בלחיצת כפתור
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -33,5 +33,5 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add last_hash_*.txt
+          git add last_hash*.txt || true
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update hash" && git push)
