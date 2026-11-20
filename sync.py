@@ -18,6 +18,13 @@ SHABBAT_INTERVAL_SECONDS = 5 * 3600
 CHANNELS = {
     "Moshepargod": "2/1/1/1",
     "GbmMDm": "2/1/1/2",
+    "amitsegal": "2/1/2/1/1",
+    "yinonews": "2/1/2/1/2",
+    "lieldaphna": "2/1/2/1/3",
+    "MichaelShemesh": "2/1/2/1/4",
+    "barakravid1": "2/1/2/1/5",
+    "kastelmoti14": "2/1/2/1/6",
+    "moriahdoron": "2/1/2/1/7",
     "idofootball": "2/2/1/0",
     "barcamaniail": "2/2/1/1",
     "BarcaOnlineChannel": "2/2/1/2",
@@ -46,6 +53,9 @@ CHANNELS = {
     "IsraeliBasketbal": "2/2/4/6",
     "pointsinthepaint": "2/2/4/7",
     "DeniAvdijaUpdates": "2/2/4/8",
+    "danielamram3": "2/4/1",
+    "Bidur": "2/4/2",
+    "checkpointheb": "2/4/3",
 }
 
 def get_israel_sunset_utc(dt_date):
