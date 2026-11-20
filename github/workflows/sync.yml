@@ -1,0 +1,37 @@
+name: Sync Telegram to Yemot
+
+on:
+  schedule:
+    - cron: '*/5 * * * *' # רץ אוטומטית כל 5 דקות
+  workflow_dispatch:       # מאפשר גם הפעלה ידנית בלחיצת כפתור
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install gTTS requests beautifulsoup4
+
+      - name: Run sync script
+        env:
+          NAME: ${{ secrets.NAME }}
+          PASS: ${{ secrets.PASS }}
+        run: python sync.py
+
+      - name: Save last hash
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add last_hash.txt
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update hash" && git push)
