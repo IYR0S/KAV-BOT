@@ -30,6 +30,12 @@ CHANNELS = {
     "sport5israel": "2/2/3/4",
 }
 
+def clean_text(raw_text):
+    text = re.sub(r'https?://\S+', '', raw_text)
+    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,!?\'"():\-–—%/@#]', '', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
+
 def sync_channel(channel_name, extension):
     hash_file = f"last_hash_{channel_name}.txt"
     print(f"Checking channel: {channel_name} -> {extension}")
@@ -47,9 +53,7 @@ def sync_channel(channel_name, extension):
         cleaned_posts = []
         
         for m in recent:
-            text = m.get_text(separator=" ")
-            text = re.sub(r'https?://\S+', '', text)
-            text = re.sub(r'\s+', ' ', text).strip()
+            text = clean_text(m.get_text(separator=" "))
             if text:
                 cleaned_posts.append(text)
 
