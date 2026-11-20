@@ -10,12 +10,12 @@ PASSWORD = os.environ["PASS"]
 MAX_MESSAGES = 5
 
 CHANNELS = {
-    "barcamaniail": "2/2/1",
-    "BarcaOnlineChannel": "2/2/2",
-    "madrid_behind": "2/2/5",
-    "realmadrid_il": "2/2/6",
-    "madridismoISR": "2/2/7",
-    "israelrealmadrid": "2/2/8",
+    "barcamaniail": "2/2/1/1",
+    "BarcaOnlineChannel": "2/2/1/2",
+    "madrid_behind": "2/2/1/5",
+    "realmadrid_il": "2/2/1/6",
+    "madridismoISR": "2/2/1/7",
+    "israelrealmadrid": "2/2/1/8",
 }
 
 def sync_channel(channel_name, extension):
