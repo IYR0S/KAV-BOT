@@ -33,10 +33,10 @@ jobs:
           PASS: ${{ secrets.PASS }}
         run: python sync.py
 
-      - name: Save last hash
+      - name: Save state
         run: |
           rm -f temp_*.mp3
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add last_hash*.txt last_shabbat_run.txt || true
-          git diff --staged --quiet || (git commit -m "Update hash" && git pull --rebase && git push)
+          git add channels_state.json last_shabbat_run.txt || true
+          git diff --staged --quiet || (git commit -m "Update state" && git pull --rebase && git push)
