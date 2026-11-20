@@ -9,11 +9,15 @@ PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 MAX_MESSAGES = 5
 
-# רשימת הערוצים והשלוחה המתאימה לכל אחד (ערוץ : שלוחה)
+# מיפוי הערוצים לשלוחות תחת 2/2
 CHANNELS = {
-    "danielamram3": "2/2/1",
-    "madrid_behind": "2/1/1",  # החלף בשם הערוץ השני (בלי @)
-    "barcamaniail": "2/1/2",  # החלף בשם הערוץ השלישי (אפשר להוסיף עוד שורות)
+    "barcamaniail": "2/2/1",      # בארסה מאניה
+    "BarcaOnlineChannel": "2/2/2", # בארסה אונליין
+    "madrid_behind": "2/2/5",     # מאחורי הקלעים
+    "realmadrid_il": "2/2/6",     # גלקטיקוס
+    "madridismoISR": "2/2/7",     # מדרידיסימו
+    "israelrealmadrid": "2/2/8",  # ריאל מדריד ישראל
+    ,    # הסר את הסולמית והתאם שלוחה אם תרצה לשמור גם אותו
 }
 
 def sync_channel(channel_name, extension):
