@@ -9,20 +9,18 @@ PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 MAX_MESSAGES = 5
 
-# מיפוי הערוצים לשלוחות תחת 2/2
 CHANNELS = {
-    "barcamaniail": "2/2/1",      # בארסה מאניה
-    "BarcaOnlineChannel": "2/2/2", # בארסה אונליין
-    "madrid_behind": "2/2/5",     # מאחורי הקלעים
-    "realmadrid_il": "2/2/6",     # גלקטיקוס
-    "madridismoISR": "2/2/7",     # מדרידיסימו
-    "israelrealmadrid": "2/2/8",  # ריאל מדריד ישראל
-    ,    # הסר את הסולמית והתאם שלוחה אם תרצה לשמור גם אותו
+    "barcamaniail": "2/2/1",
+    "BarcaOnlineChannel": "2/2/2",
+    "madrid_behind": "2/2/5",
+    "realmadrid_il": "2/2/6",
+    "madridismoISR": "2/2/7",
+    "israelrealmadrid": "2/2/8",
 }
 
 def sync_channel(channel_name, extension):
     hash_file = f"last_hash_{channel_name}.txt"
-    print(f"--- בודק ערוץ: {channel_name} (שלוחה {extension}) ---")
+    print(f"Checking channel: {channel_name} -> {extension}")
     
     try:
         res = requests.get(f"https://t.me/s/{channel_name}", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
@@ -30,7 +28,7 @@ def sync_channel(channel_name, extension):
         msgs = soup.find_all("div", class_="tgme_widget_message_text")
         
         if not msgs:
-            print(f"לא נמצאו הודעות בערוץ {channel_name}.")
+            print(f"No messages found in {channel_name}.")
             return
 
         recent = list(reversed(msgs[-MAX_MESSAGES:]))
@@ -51,10 +49,10 @@ def sync_channel(channel_name, extension):
                 last_hash = f.read().strip()
 
         if current_hash == last_hash:
-            print(f"אין עדכונים חדשים ב-{channel_name}.")
+            print(f"No new updates in {channel_name}.")
             return
 
-        print(f"זוהו הודעות חדשות ב-{channel_name}! מעלה לשלוחה {extension}...")
+        print(f"New messages in {channel_name}! Uploading to {extension}...")
 
         for idx, post_text in enumerate(cleaned_posts):
             local_file = f"temp_{channel_name}_{idx}.mp3"
@@ -72,14 +70,14 @@ def sync_channel(channel_name, extension):
                     },
                     files={"file": f}
                 )
-            print(f"  הועלה {yemot_filename} לשלוחה {extension}: {resp.json().get('responseStatus')}")
+            print(f"  Uploaded {yemot_filename} to {extension}: {resp.json().get('responseStatus')}")
 
         with open(hash_file, "w") as f:
             f.write(current_hash)
-        print(f"הסנכרון עבור {channel_name} הושלם!")
+        print(f"Sync completed for {channel_name}!")
 
     except Exception as e:
-        print(f"שגיאה בסנכרון הערוץ {channel_name}: {e}")
+        print(f"Error syncing {channel_name}: {e}")
 
 def main():
     for channel, ext in CHANNELS.items():
