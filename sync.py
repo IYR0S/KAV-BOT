@@ -28,6 +28,15 @@ CHANNELS = {
     "vilensikur": "2/2/3/2",
     "HoleAlKaduregel": "2/2/3/3",
     "sport5israel": "2/2/3/4",
+    "NBAstatistics1": "2/2/4/0",
+    "Nbalifetime": "2/2/4/1",
+    "deni_avdija_israel": "2/2/4/2",
+    "BasketballzoneIL": "2/2/4/3",
+    "basketballdell": "2/2/4/4",
+    "euroleageisraelgiboy": "2/2/4/5",
+    "IsraeliBasketbal": "2/2/4/6",
+    "pointsinthepaint": "2/2/4/7",
+    "DeniAvdijaUpdates": "2/2/4/8",
 }
 
 def clean_text(raw_text):
