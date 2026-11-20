@@ -10,8 +10,10 @@ PASSWORD = os.environ["PASS"]
 MAX_MESSAGES = 5
 
 CHANNELS = {
+    "idofootball": "2/2/1/0",
     "barcamaniail": "2/2/1/1",
     "BarcaOnlineChannel": "2/2/1/2",
+    "TikiTachles1": "2/2/1/3",
     "madrid_behind": "2/2/1/5",
     "realmadrid_il": "2/2/1/6",
     "madridismoISR": "2/2/1/7",
