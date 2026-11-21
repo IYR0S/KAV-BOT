@@ -12,7 +12,7 @@ from gtts import gTTS
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
-SPEECH_SPEED = 1.3
+SPEECH_SPEED = 1.5
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
@@ -74,6 +74,39 @@ CHANNELS = {
     "CelebIL": "2/4/4",
     "OvadiaTubul": "2/4/5",
 }
+
+LINK_PATTERN = re.compile(
+    r'(?:https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|youtu\.be/\S+|bit\.ly/\S+|tinyurl\.com/\S+|@\w+|'
+    r'\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:com|co\.il|org\.il|net|org|me|ly|gl|gg|io|tv|news|il)(?:/\S*)?)',
+    re.IGNORECASE
+)
+
+CHANNEL_SIGNATURES = [
+    "נטו ספורט",
+    "נטו כדורגל בטלגרם",
+    "נטו כדורגל",
+    "בארסה מאניה",
+    "בארסה אונליין",
+    "פוטבול פור יו",
+    "עולמו של הכדור",
+    "שערים בזמן אמת",
+    "כדורגלנד",
+    "כדרוגלנד",
+    "אנביאיי ישראל",
+    "אנביאיי לייפטיים",
+    "באסקטבול זון",
+    "כדורסל לייב",
+    "יורוליג ישראל",
+    "כדורסל ישראלי עדכונים",
+    "דני אבדיה עדכונים",
+    "לערוץ הרשמי",
+    "להצטרפות לערוץ",
+    "הצטרפו לערוץ",
+    "לכל העדכונים",
+    "לצפייה בכתבה",
+    "לכתבה המלאה",
+    "לקריאה נוספת",
+]
 
 def get_israel_sunset_utc(dt_date):
     lat = 31.7683
@@ -139,10 +172,27 @@ def should_skip_for_shabbat():
         f.write(str(now_ts))
     return False
 
-def clean_text(raw_text):
-    text = re.sub(r'https?://\S+', '', raw_text)
-    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,!?\'"():\-–—%/@#]', '', text)
+def clean_and_filter_text(raw_text, has_link_tag=False):
+    had_link = has_link_tag or bool(LINK_PATTERN.search(raw_text))
+    text = LINK_PATTERN.sub(' ', raw_text)
+    text = text.replace('\u200d', '').replace('\ufe0f', '')
+    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,!?\'"():\-–—%]', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
+
+    for sig in CHANNEL_SIGNATURES:
+        if text.endswith(sig):
+            text = text[:-len(sig)].strip(" -–—:.,|")
+
+    words = [w for w in text.split() if len(w) > 1 or w.isdigit()]
+    if not words:
+        return ""
+
+    if had_link and len(words) < 5:
+        return ""
+
+    if len(words) < 2 and len(text) < 8:
+        return ""
+
     return text
 
 def load_state():
@@ -158,7 +208,7 @@ def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
 
-def generate_fast_audio(text, output_file, speed=1.3):
+def generate_fast_audio(text, output_file, speed=1.5):
     raw_file = f"raw_{output_file}"
     tts = gTTS(text=text, lang='iw')
     tts.save(raw_file)
@@ -202,7 +252,8 @@ def sync_channel(channel_name, extension, state):
             text_div = w.find("div", class_="tgme_widget_message_text")
             if not text_div:
                 continue
-            text = clean_text(text_div.get_text(separator=" "))
+            has_link_tag = bool(text_div.find("a"))
+            text = clean_and_filter_text(text_div.get_text(separator=" "), has_link_tag=has_link_tag)
             if text:
                 posts.append((post_id, text))
 
