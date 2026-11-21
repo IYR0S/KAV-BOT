@@ -3,6 +3,7 @@ import re
 import json
 import math
 import time
+import subprocess
 import requests
 from datetime import datetime, timezone
 from bs4 import BeautifulSoup
@@ -11,11 +12,13 @@ from gtts import gTTS
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
+SPEECH_SPEED = 1.3
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
 CHANNELS = {
+    "N12_news_Israel": "2/1/0",
     "Moshepargod": "2/1/1/1",
     "GbmMDm": "2/1/1/2",
     "amitsegal": "2/1/2/1/1",
@@ -25,6 +28,17 @@ CHANNELS = {
     "barakravid1": "2/1/2/1/5",
     "kastelmoti14": "2/1/2/1/6",
     "moriahdoron": "2/1/2/1/7",
+    "abualiexpress": "2/1/2/2/1",
+    "HallelBittonRosen": "2/1/2/2/2",
+    "amirbohbot": "2/1/2/2/3",
+    "Doron_Kadosh": "2/1/2/2/4",
+    "yosiyehoshua": "2/1/2/2/5",
+    "tzap1": "2/1/3/1",
+    "ZiratNews": "2/1/3/2",
+    "merkaz": "2/1/3/3",
+    "newsonlineils": "2/1/3/4",
+    "Newsssssss11": "2/1/3/5",
+    "merega_lerega": "2/1/3/6",
     "idofootball": "2/2/1/0",
     "barcamaniail": "2/2/1/1",
     "BarcaOnlineChannel": "2/2/1/2",
@@ -33,6 +47,7 @@ CHANNELS = {
     "realmadrid_il": "2/2/1/6",
     "madridismoISR": "2/2/1/7",
     "israelrealmadrid": "2/2/1/8",
+    "la_masiafcb": "2/2/1/9",
     "antony4u": "2/2/2/0",
     "neto_sport": "2/2/2/1",
     "OlamoShelHacadur1": "2/2/2/2",
@@ -56,6 +71,8 @@ CHANNELS = {
     "danielamram3": "2/4/1",
     "Bidur": "2/4/2",
     "checkpointheb": "2/4/3",
+    "CelebIL": "2/4/4",
+    "OvadiaTubul": "2/4/5",
 }
 
 def get_israel_sunset_utc(dt_date):
@@ -141,6 +158,23 @@ def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
 
+def generate_fast_audio(text, output_file, speed=1.3):
+    raw_file = f"raw_{output_file}"
+    tts = gTTS(text=text, lang='iw')
+    tts.save(raw_file)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", raw_file, "-filter:a", f"atempo={speed}", "-vn", output_file],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+    except Exception:
+        os.replace(raw_file, output_file)
+    finally:
+        if os.path.exists(raw_file):
+            os.remove(raw_file)
+
 def sync_channel(channel_name, extension, state):
     print(f"Checking channel: {channel_name} -> {extension}")
     ch_state = state.get(channel_name, {"last_post_id": 0, "next_file_num": 0})
@@ -191,8 +225,7 @@ def sync_channel(channel_name, extension, state):
 
         for post_id, post_text in new_posts:
             local_file = f"temp_{channel_name}_{post_id}.mp3"
-            tts = gTTS(text=post_text, lang='iw')
-            tts.save(local_file)
+            generate_fast_audio(post_text, local_file, SPEECH_SPEED)
 
             yemot_filename = f"{next_file_num:03d}.mp3"
             with open(local_file, "rb") as f:
@@ -207,6 +240,9 @@ def sync_channel(channel_name, extension, state):
                 )
             status = resp.json().get("responseStatus")
             print(f"  Post #{post_id} -> {yemot_filename} in {extension}: {status}")
+
+            if os.path.exists(local_file):
+                os.remove(local_file)
 
             if status == "OK":
                 last_post_id = post_id
