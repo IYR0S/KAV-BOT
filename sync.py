@@ -12,8 +12,9 @@ from gtts import gTTS
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
-SPEECH_SPEED = 1.5
+SPEECH_SPEED = 1.75
 STATE_FILE = "channels_state.json"
+INI_SYNC_FLAG = "ini_synced_v2.flag"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
@@ -86,6 +87,24 @@ CHANNELS = {
     "OvadiaTubul": "2/4/5",
 }
 
+PLAYFILE_EXT_INI = """type=playfile
+say_details_message=no
+playfile_beep=no
+playfile_save_location=yes
+playfile_seek_time=10
+control_play1=seek_back
+control_play2=prev
+control_play3=seek_forward
+control_play4=seek_back_5m
+control_play5=pause
+control_play6=seek_forward_5m
+control_play7=speed
+control_play8=next
+control_play9=favorite_add
+control_play0=return_root
+control_play*=return
+"""
+
 LINK_PATTERN = re.compile(
     r'(?:https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|youtu\.be/\S+|bit\.ly/\S+|tinyurl\.com/\S+|@\w+|'
     r'\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:com|co\.il|org\.il|net|org|me|ly|gl|gg|io|tv|news|il)(?:/\S*)?)',
@@ -122,6 +141,37 @@ CHANNEL_SIGNATURES = [
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Mozilla/5.0"})
+
+def push_ext_ini_to_all():
+    if os.path.exists(INI_SYNC_FLAG):
+        return
+    print("Uploading playfile ext.ini settings to all extensions...")
+    temp_ini = "temp_ext.ini"
+    with open(temp_ini, "w", encoding="utf-8") as f:
+        f.write(PLAYFILE_EXT_INI)
+
+    all_paths = list(CHANNELS.values()) + ["9/1"]
+    for ext in all_paths:
+        try:
+            with open(temp_ini, "rb") as f:
+                resp = SESSION.post(
+                    "https://www.call2all.co.il/ym/api/UploadFile",
+                    data={
+                        "token": f"{PHONE_NUMBER}:{PASSWORD}",
+                        "path": f"ivr2:{ext}/ext.ini"
+                    },
+                    files={"file": f},
+                    timeout=15
+                )
+            print(f"  ext.ini -> {ext}: {resp.json().get('responseStatus')}")
+        except Exception as e:
+            print(f"  ext.ini failed for {ext}: {e}")
+
+    if os.path.exists(temp_ini):
+        os.remove(temp_ini)
+
+    with open(INI_SYNC_FLAG, "w") as f:
+        f.write("done")
 
 def get_israel_sunset_utc(dt_date):
     lat = 31.7683
@@ -228,7 +278,7 @@ def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
 
-def generate_fast_audio(text, output_file, speed=1.5):
+def generate_fast_audio(text, output_file, speed=1.75):
     raw_file = f"raw_{output_file}"
     try:
         tts = gTTS(text=text, lang='iw')
@@ -353,6 +403,8 @@ def sync_channel(channel_name, extension, state):
 def main():
     if should_skip_for_shabbat():
         return
+
+    push_ext_ini_to_all()
 
     state = load_state()
     for channel, ext in CHANNELS.items():
