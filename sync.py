@@ -68,6 +68,7 @@ CHANNELS = {
     "IsraeliBasketbal": "2/2/4/6",
     "pointsinthepaint": "2/2/4/7",
     "DeniAvdijaUpdates": "2/2/4/8",
+    "OsimNBA": "2/2/4/9",
     "AI_tg_il": "2/3/1/1",
     "aiilnews": "2/3/1/2",
     "ai_hebrew": "2/3/1/3",
@@ -109,6 +110,7 @@ CHANNEL_SIGNATURES = [
     "יורוליג ישראל",
     "כדורסל ישראלי עדכונים",
     "דני אבדיה עדכונים",
+    "עושים אן בי איי",
     "לערוץ הרשמי",
     "להצטרפות לערוץ",
     "הצטרפו לערוץ",
@@ -117,6 +119,9 @@ CHANNEL_SIGNATURES = [
     "לכתבה המלאה",
     "לקריאה נוספת",
 ]
+
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "Mozilla/5.0"})
 
 def get_israel_sunset_utc(dt_date):
     lat = 31.7683
@@ -189,9 +194,14 @@ def clean_and_filter_text(raw_text, has_link_tag=False):
     text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,!?\'"():\-–—%]', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
 
-    for sig in CHANNEL_SIGNATURES:
-        if text.endswith(sig):
-            text = text[:-len(sig)].strip(" -–—:.,|")
+    changed = True
+    while changed and text:
+        changed = False
+        text = text.strip(" -–—:.,|")
+        for sig in CHANNEL_SIGNATURES:
+            if text.endswith(sig):
+                text = text[:-len(sig)].strip(" -–—:.,|")
+                changed = True
 
     words = [w for w in text.split() if len(w) > 1 or w.isdigit()]
     if not words:
@@ -220,8 +230,15 @@ def save_state(state):
 
 def generate_fast_audio(text, output_file, speed=1.5):
     raw_file = f"raw_{output_file}"
-    tts = gTTS(text=text, lang='iw')
-    tts.save(raw_file)
+    try:
+        tts = gTTS(text=text, lang='iw')
+        tts.save(raw_file)
+    except Exception as e:
+        print(f"  TTS failed: {e}")
+        if os.path.exists(raw_file):
+            os.remove(raw_file)
+        return False
+
     try:
         subprocess.run(
             ["ffmpeg", "-y", "-i", raw_file, "-filter:a", f"atempo={speed}", "-vn", output_file],
@@ -229,11 +246,15 @@ def generate_fast_audio(text, output_file, speed=1.5):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
-    except Exception:
-        os.replace(raw_file, output_file)
+    except Exception as e:
+        print(f"  ffmpeg speed failed ({e}), using standard speed.")
+        if os.path.exists(raw_file):
+            os.replace(raw_file, output_file)
     finally:
         if os.path.exists(raw_file):
             os.remove(raw_file)
+
+    return os.path.exists(output_file)
 
 def sync_channel(channel_name, extension, state):
     print(f"Checking channel: {channel_name} -> {extension}")
@@ -242,7 +263,8 @@ def sync_channel(channel_name, extension, state):
     next_file_num = ch_state.get("next_file_num", 0)
 
     try:
-        res = requests.get(f"https://t.me/s/{channel_name}", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        res = SESSION.get(f"https://t.me/s/{channel_name}", timeout=15)
+        res.raise_for_status()
         soup = BeautifulSoup(res.text, "html.parser")
         wrappers = soup.find_all("div", class_="tgme_widget_message")
 
@@ -286,36 +308,44 @@ def sync_channel(channel_name, extension, state):
 
         for post_id, post_text in new_posts:
             local_file = f"temp_{channel_name}_{post_id}.mp3"
-            generate_fast_audio(post_text, local_file, SPEECH_SPEED)
+            if not generate_fast_audio(post_text, local_file, SPEECH_SPEED):
+                print(f"  Skipping post #{post_id} due to TTS error, stopping channel sync to retry later.")
+                break
 
             yemot_filename = f"{next_file_num:03d}.mp3"
-            with open(local_file, "rb") as f:
-                resp = requests.post(
-                    "https://www.call2all.co.il/ym/api/UploadFile",
-                    data={
-                        "token": f"{PHONE_NUMBER}:{PASSWORD}",
-                        "path": f"ivr2:{extension}/{yemot_filename}",
-                        "convertAudio": "1"
-                    },
-                    files={"file": f}
-                )
-            status = resp.json().get("responseStatus")
-            print(f"  Post #{post_id} -> {yemot_filename} in {extension}: {status}")
+            status = "ERROR"
+            try:
+                with open(local_file, "rb") as f:
+                    resp = SESSION.post(
+                        "https://www.call2all.co.il/ym/api/UploadFile",
+                        data={
+                            "token": f"{PHONE_NUMBER}:{PASSWORD}",
+                            "path": f"ivr2:{extension}/{yemot_filename}",
+                            "convertAudio": "1"
+                        },
+                        files={"file": f},
+                        timeout=30
+                    )
+                status = resp.json().get("responseStatus", "ERROR")
+            except Exception as upload_err:
+                print(f"  Upload exception for post #{post_id}: {upload_err}")
+            finally:
+                if os.path.exists(local_file):
+                    os.remove(local_file)
 
-            if os.path.exists(local_file):
-                os.remove(local_file)
+            print(f"  Post #{post_id} -> {yemot_filename} in {extension}: {status}")
 
             if status == "OK":
                 last_post_id = post_id
                 next_file_num += 1
+                state[channel_name] = {
+                    "last_post_id": last_post_id,
+                    "next_file_num": next_file_num
+                }
+                save_state(state)
             else:
                 print(f"  Upload failed for post #{post_id}, stopping channel sync to retry later.")
                 break
-
-        state[channel_name] = {
-            "last_post_id": last_post_id,
-            "next_file_num": next_file_num
-        }
 
     except Exception as e:
         print(f"Error syncing {channel_name}: {e}")
