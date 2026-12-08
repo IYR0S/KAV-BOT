@@ -12,7 +12,7 @@ from gtts import gTTS
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
-SPEECH_SPEED = 1.75
+SPEECH_SPEED = 1.5
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
