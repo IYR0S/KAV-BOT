@@ -13,7 +13,10 @@ PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
 SPEECH_SPEED = 1.3
-MAX_FILES_PER_EXT = 1000
+MAX_FILES_PER_EXT = 990
+KEEP_ON_ROLLOVER = 50
+MAX_TTS_CHARS = 2500
+MAX_TTS_RETRIES = 3
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 ACRONYMS_DB_FILE = "acronyms_db.json"
@@ -101,10 +104,9 @@ TRAILING_TAGS_RE = re.compile(r'(?:[\s.,!?:;\-–—|()"\']*[@#][\u0590-\u05FFa-
 BIDI_CONTROL_RE = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]')
 NIQQUD_RE = re.compile(r'[\u0591-\u05C7]')
 INLINE_BTN_CLASS_RE = re.compile(r'tgme_widget_message_inline_(?:keyboard|button|row)')
+NUMERIC_AUDIO_FILE_RE = re.compile(r'^(\d{3})\.(wav|mp3)$', re.IGNORECASE)
 
-# Curated high-precision acronyms tailored for Hebrew phone TTS
 CORE_ACRONYMS = {
-    # ממשלה, פוליטיקה ומשפט
     'רה"מ': 'ראש הממשלה',
     'ח"כ': 'חבר כנסת',
     'ח"כים': 'חברי כנסת',
@@ -130,8 +132,6 @@ CORE_ACRONYMS = {
     'חו"ב': 'חוץ וביטחון',
     'הלמ"ס': 'הלשכה המרכזית לסטטיסטיקה',
     'למ"ס': 'הלשכה המרכזית לסטטיסטיקה',
-
-    # צבא, ביטחון ומשטרה
     'צה"ל': 'צבא הגנה לישראל',
     'רמטכ"ל': 'ראש המטה הכללי',
     'הרמטכ"ל': 'הרמטכ"ל',
@@ -173,8 +173,6 @@ CORE_ACRONYMS = {
     'מד"א': 'מגן דוד אדום',
     'כב"ה': 'כבאות והצלה',
     'זק"א': 'זיהוי קורבנות אסון',
-
-    # מקומות, מדינות וארגונים בינלאומיים
     'ארה"ב': 'ארצות הברית',
     'או"ם': 'האומות המאוחדות',
     'אונר"א': 'סוכנות הסעד של האו"ם',
@@ -195,8 +193,6 @@ CORE_ACRONYMS = {
     'ק"ש': 'קריית שמונה',
     'נתב"ג': 'נמל התעופה בן גוריון',
     'סה"כ': 'סך הכל',
-
-    # כלכלה, בריאות ותקשורת
     'ש"ח': 'שקלים חדשים',
     'מע"מ': 'מס ערך מוסף',
     'קופ"ח': 'קופת חולים',
@@ -210,8 +206,6 @@ CORE_ACRONYMS = {
     'ערוץ 12': 'ערוץ שתים עשרה',
     'ערוץ 13': 'ערוץ שלוש עשרה',
     'ערוץ 14': 'ערוץ ארבע עשרה',
-
-    # יחידות מידה וקיצורי לשון נפוצים
     'ע"פ': 'על פי',
     'עפ"י': 'על פי',
     'כ"כ': 'כל כך',
@@ -241,8 +235,6 @@ CORE_ACRONYMS = {
     'ער"ש': 'ערב שבת',
     'יוה"כ': 'יום הכיפורים',
     'ר"ה': 'ראש השנה',
-
-    # ספורט, כדורגל ו-NBA
     'מכבי ת"א': 'מכבי תל אביב',
     'הפועל ת"א': 'הפועל תל אביב',
     'הפועל ב"ש': 'הפועל באר שבע',
@@ -250,8 +242,6 @@ CORE_ACRONYMS = {
     'הפועל פ"ת': 'הפועל פתח תקווה',
     'עירוני ק"ש': 'עירוני קריית שמונה',
     'צ\'מפיונס': 'ליגת האלופות',
-
-    # ראשי תיבות באנגלית לערוצי ספורט, חדשות וטכנולוגיה
     'AI': 'בינה מלאכותית',
     'AGI': 'בינה מלאכותית כללית',
     'GPT': 'ג\'י פי טי',
@@ -490,6 +480,136 @@ def should_skip_for_shabbat():
     with open(SHABBAT_STATE_FILE, "w") as f:
         f.write(str(now_ts))
     return False
+
+
+# --- Safe Yemot Directory Inspection & Smart Rollover ---
+
+def get_yemot_numeric_files(extension):
+    """
+    Fetches actual 3-digit audio files in the Yemot extension via GetIVR2Dir.
+    Returns dict {int_num: filename} or None on API/network error.
+    """
+    token = f"{PHONE_NUMBER}:{PASSWORD}"
+    try:
+        resp = SESSION.post(
+            "https://www.call2all.co.il/ym/api/GetIVR2Dir",
+            data={"token": token, "path": f"ivr2:{extension}"},
+            timeout=20,
+        )
+        data = resp.json()
+        if data.get("responseStatus") != "OK":
+            print(f"  GetIVR2Dir failed for {extension}: {data.get('responseStatus')}")
+            return None
+
+        files_map = {}
+        for item in data.get("files", []):
+            name = (item.get("name") or "").strip()
+            m = NUMERIC_AUDIO_FILE_RE.match(name)
+            if m:
+                num = int(m.group(1))
+                # Prefer .wav if both somehow exist
+                if num not in files_map or name.lower().endswith(".wav"):
+                    files_map[num] = name
+        return files_map
+    except Exception as e:
+        print(f"  GetIVR2Dir exception for {extension}: {e}")
+        return None
+
+
+def batch_delete_yemot_files(extension, filenames):
+    """Deletes a list of filenames in fast batches of 50 using what0..what49."""
+    if not filenames:
+        return
+    token = f"{PHONE_NUMBER}:{PASSWORD}"
+    for i in range(0, len(filenames), 50):
+        chunk = filenames[i:i + 50]
+        payload = {"token": token, "action": "delete"}
+        for idx, fname in enumerate(chunk):
+            payload[f"what{idx}"] = f"ivr2:{extension}/{fname}"
+        try:
+            SESSION.post(
+                "https://www.call2all.co.il/ym/api/FileAction",
+                data=payload,
+                timeout=30,
+            )
+        except Exception as e:
+            print(f"  Batch delete warning ({extension} chunk {i}): {e}")
+
+
+def rollover_yemot_extension(extension):
+    """
+    Safe rollover verified against live Yemot directory:
+    1. Checks live files via GetIVR2Dir. If max file < MAX_FILES_PER_EXT - 1 (e.g. after a failed git push),
+       skips deletion and simply returns max_num + 1.
+    2. Deletes older files, keeping the most recent KEEP_ON_ROLLOVER (50) files.
+    3. Moves kept files down to 000..049 using the correct 'what0' parameter.
+    4. Re-verifies via GetIVR2Dir and deletes any stray file >= new_idx so nothing blocks new uploads.
+    Returns new next_file_num, or None if rollover could not safely run.
+    """
+    files_map = get_yemot_numeric_files(extension)
+    if files_map is None:
+        return None
+
+    if not files_map:
+        return 0
+
+    max_existing = max(files_map.keys())
+    if max_existing < MAX_FILES_PER_EXT - 1:
+        synced_next = max_existing + 1
+        print(f"  Rollover skipped for {extension}: live max file is {max_existing:03d} (< {MAX_FILES_PER_EXT - 1}). Syncing next_file_num -> {synced_next}.")
+        return synced_next
+
+    sorted_items = sorted(files_map.items(), key=lambda x: x[0])
+    to_keep = sorted_items[-KEEP_ON_ROLLOVER:]
+    to_delete = [fname for _, fname in sorted_items[:-KEEP_ON_ROLLOVER]]
+
+    print(f"  Rolling over {extension}: deleting {len(to_delete)} old files and shifting last {len(to_keep)} files -> 000..")
+
+    # Step 1: Delete old files in batches of 50
+    batch_delete_yemot_files(extension, to_delete)
+
+    # Step 2: Move kept files down to 000..049 using 'what0'
+    token = f"{PHONE_NUMBER}:{PASSWORD}"
+    new_idx = 0
+    for old_num, fname in to_keep:
+        ext_part = fname.rsplit(".", 1)[-1].lower()
+        if old_num == new_idx:
+            new_idx += 1
+            continue
+
+        src = f"ivr2:{extension}/{fname}"
+        dst = f"ivr2:{extension}/{new_idx:03d}.{ext_part}"
+        moved = False
+        for _ in range(2):
+            try:
+                resp = SESSION.post(
+                    "https://www.call2all.co.il/ym/api/FileAction",
+                    data={
+                        "token": token,
+                        "action": "move",
+                        "what0": src,
+                        "target": dst,
+                    },
+                    timeout=20,
+                )
+                if resp.json().get("responseStatus") == "OK":
+                    moved = True
+                    break
+            except Exception as e:
+                print(f"  Move warning ({src} -> {dst}): {e}")
+        if moved:
+            new_idx += 1
+
+    # Step 3: Verify via GetIVR2Dir that no high-numbered files (>= new_idx) remain to block new messages
+    remaining = get_yemot_numeric_files(extension)
+    if remaining is not None:
+        blockers = [fname for num, fname in remaining.items() if num >= new_idx]
+        if blockers:
+            print(f"  Cleaning {len(blockers)} leftover high-numbered file(s) in {extension} after rollover...")
+            batch_delete_yemot_files(extension, blockers)
+
+    print(f"  Rollover complete for {extension}. Kept {new_idx} recent files; next upload will be {new_idx:03d}.")
+    return new_idx
 
 
 # --- Massive Acronyms Database Builder & Expander ---
@@ -939,7 +1059,12 @@ def save_state(state):
         json.dump(state, f, indent=2, ensure_ascii=False)
 
 
-def generate_fast_audio(text, output_file, speed=1.75):
+def generate_fast_audio(text, output_file, speed=SPEECH_SPEED):
+    # Safe truncation for very long posts so gTTS never chokes
+    if len(text) > MAX_TTS_CHARS:
+        cut = text[:MAX_TTS_CHARS].rsplit(" ", 1)[0]
+        text = cut if cut else text[:MAX_TTS_CHARS]
+
     raw_file = f"raw_{output_file}"
     try:
         tts = gTTS(text=text, lang='iw')
@@ -972,7 +1097,7 @@ def sync_channel(channel_name, extension, state, acronyms_db):
     print(f"Checking channel: {channel_name} -> {extension}")
     ch_state = state.setdefault(channel_name, {"last_post_id": 0, "next_file_num": 0})
     last_post_id = ch_state.get("last_post_id", 0)
-    next_file_num = ch_state.get("next_file_num", 0) % MAX_FILES_PER_EXT
+    next_file_num = ch_state.get("next_file_num", 0)
 
     try:
         res = SESSION.get(f"https://t.me/s/{channel_name}", timeout=15)
@@ -1041,16 +1166,43 @@ def sync_channel(channel_name, extension, state, acronyms_db):
                 save_state(state)
                 continue
 
-            # Expand acronyms into full spoken Hebrew before TTS
             spoken_text = expand_acronyms(post_text, acronyms_db)
 
             local_file = f"temp_{channel_name}_{post_id}.mp3"
             if not generate_fast_audio(spoken_text, local_file, SPEECH_SPEED):
-                print(f"  Skipping post #{post_id} due to TTS error, stopping channel sync to retry later.")
-                break
+                if ch_state.get("tts_fail_post_id") == post_id:
+                    fail_count = ch_state.get("tts_fail_count", 0) + 1
+                else:
+                    fail_count = 1
+                ch_state["tts_fail_post_id"] = post_id
+                ch_state["tts_fail_count"] = fail_count
 
-            file_slot = next_file_num % MAX_FILES_PER_EXT
-            yemot_filename = f"{file_slot:03d}.mp3"
+                if fail_count >= MAX_TTS_RETRIES:
+                    print(f"  Post #{post_id} failed TTS {fail_count} times; skipping permanently so channel won't stall.")
+                    last_post_id = post_id
+                    ch_state["last_post_id"] = last_post_id
+                    ch_state.pop("tts_fail_post_id", None)
+                    ch_state.pop("tts_fail_count", None)
+                    save_state(state)
+                    continue
+                else:
+                    print(f"  TTS failed for post #{post_id} (attempt {fail_count}/{MAX_TTS_RETRIES}), retrying next run.")
+                    save_state(state)
+                    break
+
+            # Safe rollover verified against live Yemot directory when approaching 990 files
+            if next_file_num >= MAX_FILES_PER_EXT:
+                rolled_next = rollover_yemot_extension(extension)
+                if rolled_next is None:
+                    print(f"  Rollover deferred for {extension} due to API error; retrying next run.")
+                    if os.path.exists(local_file):
+                        os.remove(local_file)
+                    break
+                next_file_num = rolled_next
+                ch_state["next_file_num"] = next_file_num
+                save_state(state)
+
+            yemot_filename = f"{next_file_num:03d}.mp3"
             status = "ERROR"
             try:
                 with open(local_file, "rb") as f:
@@ -1075,9 +1227,12 @@ def sync_channel(channel_name, extension, state, acronyms_db):
 
             if status == "OK":
                 last_post_id = post_id
-                next_file_num = (file_slot + 1) % MAX_FILES_PER_EXT
+                next_file_num += 1
                 ch_state["last_post_id"] = last_post_id
                 ch_state["next_file_num"] = next_file_num
+                if ch_state.get("tts_fail_post_id") == post_id:
+                    ch_state.pop("tts_fail_post_id", None)
+                    ch_state.pop("tts_fail_count", None)
                 save_state(state)
             else:
                 print(f"  Upload failed for post #{post_id}, stopping channel sync to retry later.")
