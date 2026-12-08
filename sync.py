@@ -13,8 +13,10 @@ PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
 SPEECH_SPEED = 1.3
+MAX_FILES_PER_EXT = 1000
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
+ACRONYMS_DB_FILE = "acronyms_db.json"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
 CHANNELS = {
@@ -97,9 +99,216 @@ WORD_RE = re.compile(r'[\u0590-\u05FFa-zA-Z0-9]+')
 TAG_OR_MENTION_RE = re.compile(r'(?:^|\s)[@#][\u0590-\u05FFa-zA-Z0-9_.-]+')
 TRAILING_TAGS_RE = re.compile(r'(?:[\s.,!?:;\-–—|()"\']*[@#][\u0590-\u05FFa-zA-Z0-9_.-]+)+[\s.,!?:;\-–—|()"\']*$')
 BIDI_CONTROL_RE = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]')
+NIQQUD_RE = re.compile(r'[\u0591-\u05C7]')
 INLINE_BTN_CLASS_RE = re.compile(r'tgme_widget_message_inline_(?:keyboard|button|row)')
 
-# Tier 1: Unambiguous ad disclosures (1 match = guaranteed ad)
+# Curated high-precision acronyms tailored for Hebrew phone TTS
+CORE_ACRONYMS = {
+    # ממשלה, פוליטיקה ומשפט
+    'רה"מ': 'ראש הממשלה',
+    'ח"כ': 'חבר כנסת',
+    'ח"כים': 'חברי כנסת',
+    'ח"כית': 'חברת כנסת',
+    'יו"ר': 'יושב ראש',
+    'מנכ"ל': 'מנהל כללי',
+    'מנכ"לית': 'מנהלת כללית',
+    'מזכ"ל': 'מזכיר כללי',
+    'סמנכ"ל': 'סגן מנהל כללי',
+    'יועמ"ש': 'היועץ המשפטי לממשלה',
+    'יועמ"שית': 'היועצת המשפטית לממשלה',
+    'בג"ץ': 'בית המשפט הגבוה לצדק',
+    'בימ"ש': 'בית משפט',
+    'בימ"ש השלום': 'בית משפט השלום',
+    'בימ"ש המחוזי': 'בית המשפט המחוזי',
+    'עו"ד': 'עורך דין',
+    'עוה"ד': 'עורך הדין',
+    'רו"ח': 'רואה חשבון',
+    'ד"ר': 'דוקטור',
+    'פרופ\'': 'פרופסור',
+    'מ"מ': 'ממלא מקום',
+    'ועדת חו"ב': 'ועדת החוץ והביטחון',
+    'חו"ב': 'חוץ וביטחון',
+    'הלמ"ס': 'הלשכה המרכזית לסטטיסטיקה',
+    'למ"ס': 'הלשכה המרכזית לסטטיסטיקה',
+
+    # צבא, ביטחון ומשטרה
+    'צה"ל': 'צבא הגנה לישראל',
+    'רמטכ"ל': 'ראש המטה הכללי',
+    'הרמטכ"ל': 'הרמטכ"ל',
+    'שב"כ': 'שירות הביטחון הכללי',
+    'שב"ס': 'שירות בתי הסוהר',
+    'מפכ"ל': 'המפקח הכללי של המשטרה',
+    'המפכ"ל': 'המפקח הכללי של המשטרה',
+    'מג"ב': 'משמר הגבול',
+    'אמ"ן': 'אגף המודיעין',
+    'אט"ל': 'אגף הטכנולוגיה והלוגיסטיקה',
+    'אכ"א': 'אגף כוח האדם',
+    'מתפ"ש': 'מתאם פעולות הממשלה בשטחים',
+    'פקע"ר': 'פיקוד העורף',
+    'חה"א': 'חיל האוויר',
+    'חה"י': 'חיל הים',
+    'חטמ"ר': 'חטיבה מרחבית',
+    'מג"ד': 'מפקד גדוד',
+    'מח"ט': 'מפקד חטיבה',
+    'מ"פ': 'מפקד פלוגה',
+    'מזל"ט': 'מטוס זעיר ללא טייס',
+    'כטב"ם': 'כלי טיס בלתי מאויש',
+    'כטב"מ': 'כלי טיס בלתי מאויש',
+    'כטב"מים': 'כלי טיס בלתי מאוישים',
+    'מל"ט': 'מטוס ללא טייס',
+    'רק"ם': 'רכב קרבי משוריין',
+    'נגמ"ש': 'נושא גייסות משוריין',
+    'נגמ"שים': 'נושאי גייסות משוריינים',
+    'נ"ט': 'נגד טנקים',
+    'נ"מ': 'נגד מטוסים',
+    'מטע"ח': 'מטען חבלה',
+    'אמל"ח': 'אמצעי לחימה',
+    'שב"ח': 'שוהה בלתי חוקי',
+    'שב"חים': 'שוהים בלתי חוקיים',
+    'מח"ש': 'המחלקה לחקירות שוטרים',
+    'להב 433': 'להב ארבע שלוש שלוש',
+    'ימ"ר': 'יחידה מרכזית',
+    'יס"מ': 'יחידת סיור מיוחדת',
+    'ימ"מ': 'יחידה מרכזית מיוחדת',
+    'מד"א': 'מגן דוד אדום',
+    'כב"ה': 'כבאות והצלה',
+    'זק"א': 'זיהוי קורבנות אסון',
+
+    # מקומות, מדינות וארגונים בינלאומיים
+    'ארה"ב': 'ארצות הברית',
+    'או"ם': 'האומות המאוחדות',
+    'אונר"א': 'סוכנות הסעד של האו"ם',
+    'נאט"ו': 'ברית נאט"ו',
+    'בריה"מ': 'ברית המועצות',
+    'אש"ף': 'הארגון לשחרור פלסטין',
+    'הרש"פ': 'הרשות הפלסטינית',
+    'רש"פ': 'הרשות הפלסטינית',
+    'יו"ש': 'יהודה ושומרון',
+    'איו"ש': 'אזור יהודה ושומרון',
+    'ת"א': 'תל אביב',
+    'י-ם': 'ירושלים',
+    'ב"ש': 'באר שבע',
+    'פ"ת': 'פתח תקווה',
+    'ראשל"צ': 'ראשון לציון',
+    'ר"ג': 'רמת גן',
+    'ב"ב': 'בני ברק',
+    'ק"ש': 'קריית שמונה',
+    'נתב"ג': 'נמל התעופה בן גוריון',
+    'סה"כ': 'סך הכל',
+
+    # כלכלה, בריאות ותקשורת
+    'ש"ח': 'שקלים חדשים',
+    'מע"מ': 'מס ערך מוסף',
+    'קופ"ח': 'קופת חולים',
+    'בי"ח': 'בית חולים',
+    'ביה"ח': 'בית החולים',
+    'בי"ס': 'בית ספר',
+    'ביה"ס': 'בית הספר',
+    'אוני\'': 'אוניברסיטת',
+    'גל"צ': 'גלי צה"ל',
+    'כאן 11': 'כאן אחת עשרה',
+    'ערוץ 12': 'ערוץ שתים עשרה',
+    'ערוץ 13': 'ערוץ שלוש עשרה',
+    'ערוץ 14': 'ערוץ ארבע עשרה',
+
+    # יחידות מידה וקיצורי לשון נפוצים
+    'ע"פ': 'על פי',
+    'עפ"י': 'על פי',
+    'כ"כ': 'כל כך',
+    'בד"כ': 'בדרך כלל',
+    'בע"ה': 'בעזרת השם',
+    'ב"ה': 'ברוך השם',
+    'אי"ה': 'אם ירצה השם',
+    'ז"ל': 'זכרונו לברכה',
+    'הי"ד': 'השם ייקום דמו',
+    'שליט"א': 'שיחיה לאורך ימים טובים אמן',
+    'וכו\'': 'וכולי',
+    'וכד\'': 'וכדומה',
+    'מס\'': 'מספר',
+    'רח\'': 'רחוב',
+    'עמ\'': 'עמוד',
+    'סע\'': 'סעיף',
+    'קמ"ש': 'קילומטר לשעה',
+    'ק"מ': 'קילומטר',
+    'מ"ר': 'מטר רבוע',
+    'ס"מ': 'סנטימטר',
+    'ק"ג': 'קילוגרם',
+    'מ"ג': 'מיליגרם',
+    'לפנה"ס': 'לפני הספירה',
+    'אחה"צ': 'אחר הצהריים',
+    'לפנה"צ': 'לפני הצהריים',
+    'מוצ"ש': 'מוצאי שבת',
+    'ער"ש': 'ערב שבת',
+    'יוה"כ': 'יום הכיפורים',
+    'ר"ה': 'ראש השנה',
+
+    # ספורט, כדורגל ו-NBA
+    'מכבי ת"א': 'מכבי תל אביב',
+    'הפועל ת"א': 'הפועל תל אביב',
+    'הפועל ב"ש': 'הפועל באר שבע',
+    'מכבי פ"ת': 'מכבי פתח תקווה',
+    'הפועל פ"ת': 'הפועל פתח תקווה',
+    'עירוני ק"ש': 'עירוני קריית שמונה',
+    'צ\'מפיונס': 'ליגת האלופות',
+
+    # ראשי תיבות באנגלית לערוצי ספורט, חדשות וטכנולוגיה
+    'AI': 'בינה מלאכותית',
+    'AGI': 'בינה מלאכותית כללית',
+    'GPT': 'ג\'י פי טי',
+    'LLM': 'מודל שפה גדול',
+    'API': 'איי פי איי',
+    'CEO': 'מנכ"ל',
+    'CTO': 'סמנכ"ל טכנולוגיות',
+    'CFO': 'סמנכ"ל כספים',
+    'VP': 'סגן נשיא',
+    'VIP': 'אח"מים',
+    'NBA': 'אן בי איי',
+    'WNBA': 'דבליו אן בי איי',
+    'MVP': 'השחקן המצטיין',
+    'DPOY': 'שחקן ההגנה של העונה',
+    'ROTY': 'רוקי העונה',
+    'GM': 'מנהל מקצועי',
+    'VAR': 'מערכת הוואר',
+    'UEFA': 'אופ"א',
+    'FIFA': 'פיפ"א',
+    'UCL': 'ליגת האלופות',
+    'UEL': 'הליגה האירופית',
+    'EPL': 'הפרמייר ליג',
+    'NFL': 'אן אף אל',
+    'NHL': 'אן אייץ\' אל',
+    'MLB': 'אם אל בי',
+    'UFC': 'יו אף סי',
+    'F1': 'פורמולה אחת',
+    'IDF': 'צבא הגנה לישראל',
+    'UN': 'האומות המאוחדות',
+    'EU': 'האיחוד האירופי',
+    'USA': 'ארצות הברית',
+    'UK': 'בריטניה',
+    'FBI': 'אף בי איי',
+    'CIA': 'סי איי איי',
+    'DOJ': 'משרד המשפטים האמריקאי',
+    'SEC': 'רשות ניירות הערך האמריקאית',
+    'FDA': 'מינהל המזון והתרופות האמריקאי',
+    'NASA': 'נאס"א',
+    'NATO': 'נאט"ו',
+    'GDP': 'תוצר מקומי גולמי',
+    'IPO': 'הנפקה ראשונית',
+    'R&D': 'מחקר ופיתוח',
+    'PR': 'יחסי ציבור',
+    'PC': 'מחשב אישי',
+    'OS': 'מערכת הפעלה',
+    'iOS': 'איי או אס',
+    'UI': 'ממשק משתמש',
+    'UX': 'חוויית משתמש',
+    'VR': 'מציאות מדומה',
+    'AR': 'מציאות רבודה',
+    'EV': 'רכב חשמלי',
+    'IT': 'טכנולוגיית מידע',
+    'HR': 'משאבי אנוש',
+    'DNA': 'די אן איי',
+    'RNA': 'אר אן איי',
+}
+
 DEFINITE_AD_PHRASES = [
     "פרסום ממומן",
     "תוכן ממומן",
@@ -124,7 +333,6 @@ DEFINITE_AD_HASHTAGS_RE = re.compile(
     r'(?:^|\s)#(?:פרסום|ממומן|תוכן_שיווקי|תוכןשיווקי|תוכן_ממומן|מודעה)(?=\s|$|[.,!?:;])'
 )
 
-# Tier 2: High-precision commercial signal groups (requires 2+ distinct groups to block)
 DIRECT_CONTACT_RE = re.compile(
     r'(?:\b(?:05\d|0[23489]|07[2-9])[-\s]?\d{3}[-\s]?\d{4}\b|'
     r'\b1[-\s]?[78]00[-\s]?\d{3}[-\s]?\d{3}\b|'
@@ -214,7 +422,7 @@ CHANNEL_SIGNATURES = [
 ]
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Mozilla/5.0"})
+SESSION.headers.update({"User-Agent": "TelegramToYemotBot/1.0"})
 
 
 def get_israel_sunset_utc(dt_date):
@@ -284,6 +492,220 @@ def should_skip_for_shabbat():
     return False
 
 
+# --- Massive Acronyms Database Builder & Expander ---
+
+SOFIT_MAP = str.maketrans("ךםןףץ", "כמנפצ")
+BAD_WIKTIONARY_MARKERS = [
+    "ראו גם", "מקור", "נגזרות", "הגייה", "דקדוק", "שם עצם",
+    "תואר", "פועל", "מילה נרדפת", "סלנג", "מיושן", "לשון חז", "ארמית"
+]
+
+
+def normalize_quotes(text):
+    return text.replace("״", '"').replace("”", '"').replace("“", '"').replace("''", '"').replace("׳", "'")
+
+
+def parse_wiktionary_acronym_extract(title, extract):
+    clean_ext = NIQQUD_RE.sub("", extract or "")
+    lines = [l.strip() for l in clean_ext.splitlines() if l.strip()]
+    if not lines:
+        return ""
+
+    candidate = ""
+    for line in lines[1:6]:
+        m = re.search(r'(?:ראשי תיבות של|קיצור של)[:\s]+([^\n.()]+)', line)
+        if m:
+            candidate = m.group(1).strip(" -–—:.,;\"'")
+            break
+        m_num = re.match(r'^1\.\s*([^\n.()]+)', line)
+        if m_num:
+            candidate = m_num.group(1).strip(" -–—:.,;\"'")
+            break
+
+    if not candidate:
+        return ""
+
+    candidate = re.split(r'[;/]', candidate)[0].strip(" -–—:.,;\"'")
+
+    if any(bad in candidate for bad in BAD_WIKTIONARY_MARKERS):
+        return ""
+
+    words = candidate.split()
+    if not (2 <= len(words) <= 6):
+        return ""
+    if not all(re.fullmatch(r'[\u0590-\u05FF\-]+', w) for w in words):
+        return ""
+
+    acro_letters = re.sub(r'[^\u0590-\u05FF]', '', title).translate(SOFIT_MAP)
+    word_initials = "".join(w[0] for w in words if w).translate(SOFIT_MAP)
+    if not acro_letters or not word_initials:
+        return ""
+    if acro_letters[0] != word_initials[0]:
+        return ""
+
+    return candidate
+
+
+def build_or_load_acronyms_db():
+    db = {}
+    wiktionary_done = False
+
+    if os.path.exists(ACRONYMS_DB_FILE):
+        try:
+            with open(ACRONYMS_DB_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                db = saved.get("entries", {})
+                wiktionary_done = saved.get("wiktionary_complete", False)
+        except Exception:
+            db = {}
+
+    if not wiktionary_done:
+        print("Building massive Hebrew acronyms database from Hebrew Wiktionary...")
+        start_time = time.time()
+        api_url = "https://he.wiktionary.org/w/api.php"
+        titles = []
+        cmcontinue = None
+
+        try:
+            while True:
+                params = {
+                    "action": "query",
+                    "list": "categorymembers",
+                    "cmtitle": "קטגוריה:ראשי_תיבות",
+                    "cmnamespace": 0,
+                    "cmlimit": 500,
+                    "format": "json",
+                }
+                if cmcontinue:
+                    params["cmcontinue"] = cmcontinue
+                r = SESSION.get(api_url, params=params, timeout=15)
+                data = r.json()
+                for item in data.get("query", {}).get("categorymembers", []):
+                    t = normalize_quotes(item.get("title", "").strip())
+                    if ('"' in t or "'" in t) and 2 <= len(t) <= 12:
+                        titles.append(t)
+                cmcontinue = data.get("continue", {}).get("cmcontinue")
+                if not cmcontinue or len(titles) >= 5000:
+                    break
+
+            print(f"  Found {len(titles)} acronym entries in Wiktionary. Fetching definitions...")
+            completed_all = True
+            for i in range(0, len(titles), 20):
+                if time.time() - start_time > 35:
+                    completed_all = False
+                    print("  Time budget reached for this run; saving partial database.")
+                    break
+
+                batch = titles[i:i + 20]
+                if all(t in db for t in batch):
+                    continue
+
+                params = {
+                    "action": "query",
+                    "prop": "extracts",
+                    "exintro": 1,
+                    "explaintext": 1,
+                    "exlimit": 20,
+                    "titles": "|".join(batch),
+                    "format": "json",
+                }
+                r = SESSION.get(api_url, params=params, timeout=15)
+                pages = r.json().get("query", {}).get("pages", {})
+                for page in pages.values():
+                    t = normalize_quotes(page.get("title", "").strip())
+                    ext = page.get("extract", "")
+                    parsed = parse_wiktionary_acronym_extract(t, ext)
+                    if parsed and t not in db:
+                        db[t] = parsed
+
+            wiktionary_done = completed_all
+        except Exception as e:
+            print(f"  Wiktionary fetch interrupted ({e}), continuing with available entries.")
+
+    for k, v in CORE_ACRONYMS.items():
+        db[normalize_quotes(k)] = v
+
+    try:
+        with open(ACRONYMS_DB_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {"wiktionary_complete": wiktionary_done, "count": len(db), "entries": db},
+                f,
+                indent=2,
+                ensure_ascii=False,
+            )
+    except Exception as e:
+        print(f"  Could not save {ACRONYMS_DB_FILE}: {e}")
+
+    print(f"Loaded {len(db)} total acronyms into memory.")
+    return db
+
+
+HEBREW_PREFIXES = (
+    "וש", "ול", "וב", "ומ", "וכ", "שה", "לה", "בה", "כה", "מה",
+    "ו", "ה", "ב", "ל", "כ", "מ", "ש"
+)
+
+
+def combine_hebrew_prefix(prefix, expansion):
+    if prefix.endswith("ה") and expansion.startswith("ה"):
+        return prefix + expansion[1:]
+    if prefix in ("ב", "כ", "ל", "וב", "וכ", "ול") and expansion.startswith("ה"):
+        return prefix + expansion[1:]
+    return prefix + expansion
+
+
+def expand_acronyms(text, acronyms_db):
+    if not text or not acronyms_db:
+        return text
+
+    text = normalize_quotes(text)
+
+    multi_word_keys = [k for k in acronyms_db if " " in k]
+    for mw in sorted(multi_word_keys, key=len, reverse=True):
+        if mw in text:
+            text = text.replace(mw, acronyms_db[mw])
+
+    tokens = text.split(" ")
+    expanded_tokens = []
+
+    for tok in tokens:
+        m = re.match(r'^([(\[{"\']*)([\u0590-\u05FFa-zA-Z0-9"\'&\-]+)([)\]}.,!?:;"\']*)$', tok)
+        if not m:
+            expanded_tokens.append(tok)
+            continue
+
+        lead, core, trail = m.groups()
+        if trail.startswith("'") and (core + "'") in acronyms_db:
+            core = core + "'"
+            trail = trail[1:]
+
+        replacement = None
+
+        if core in acronyms_db:
+            replacement = acronyms_db[core]
+        elif core.upper() in acronyms_db:
+            replacement = acronyms_db[core.upper()]
+        else:
+            for pref in HEBREW_PREFIXES:
+                if core.startswith(pref) and len(core) - len(pref) >= 2:
+                    stem = core[len(pref):]
+                    if stem in acronyms_db:
+                        replacement = combine_hebrew_prefix(pref, acronyms_db[stem])
+                        break
+                    elif stem.upper() in acronyms_db:
+                        replacement = combine_hebrew_prefix(pref, acronyms_db[stem.upper()])
+                        break
+
+        if replacement:
+            expanded_tokens.append(f"{lead}{replacement}{trail}")
+        else:
+            expanded_tokens.append(tok)
+
+    return " ".join(expanded_tokens)
+
+
+# --- Content Filtering & Cleanup ---
+
 def has_inline_button(message_el):
     if message_el.find(class_=INLINE_BTN_CLASS_RE):
         return True
@@ -297,14 +719,12 @@ def has_inline_button(message_el):
 def is_advertisement(text_div):
     raw_text = text_div.get_text(separator=" ")
     normalized = BIDI_CONTROL_RE.sub("", raw_text)
-    normalized = normalized.replace("״", '"').replace("”", '"').replace("“", '"').replace("׳", "'")
+    normalized = normalize_quotes(normalized)
     normalized = re.sub(r'\s+', ' ', normalized).strip()
 
-    # Check hrefs as well for direct WhatsApp DM links
     all_hrefs = " ".join((a.get("href") or "") for a in text_div.find_all("a"))
     combined_for_contact = f"{normalized} {all_hrefs}"
 
-    # Tier 1: Unambiguous ad disclosure
     for phrase in DEFINITE_AD_PHRASES:
         if phrase in normalized:
             return True, f"definite phrase '{phrase}'"
@@ -312,7 +732,6 @@ def is_advertisement(text_div):
     if DEFINITE_AD_HASHTAGS_RE.search(normalized):
         return True, "ad hashtag"
 
-    # Tier 2: Requires 2+ distinct commercial signal categories
     matched_groups = []
     if DIRECT_CONTACT_RE.search(combined_for_contact):
         matched_groups.append("direct_contact")
@@ -472,7 +891,7 @@ def clean_and_filter_post(lines_with_flags, channel_name, state):
     for raw_line, has_link in lines_with_flags:
         line = BIDI_CONTROL_RE.sub('', raw_line)
         line = LINK_PATTERN.sub(' ', line)
-        line = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,!?\'"():\-–—%|@#]', ' ', line)
+        line = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,!?\'"():\-–—%|@#&]', ' ', line)
         line = re.sub(r'\s+', ' ', line).strip()
 
         if not line:
@@ -549,11 +968,11 @@ def generate_fast_audio(text, output_file, speed=1.75):
     return os.path.exists(output_file)
 
 
-def sync_channel(channel_name, extension, state):
+def sync_channel(channel_name, extension, state, acronyms_db):
     print(f"Checking channel: {channel_name} -> {extension}")
     ch_state = state.setdefault(channel_name, {"last_post_id": 0, "next_file_num": 0})
     last_post_id = ch_state.get("last_post_id", 0)
-    next_file_num = ch_state.get("next_file_num", 0)
+    next_file_num = ch_state.get("next_file_num", 0) % MAX_FILES_PER_EXT
 
     try:
         res = SESSION.get(f"https://t.me/s/{channel_name}", timeout=15)
@@ -597,7 +1016,6 @@ def sync_channel(channel_name, extension, state):
         print(f"Found {len(new_raw_posts)} new post(s) in {channel_name}! Processing...")
 
         for post_id, message_el, text_div in new_raw_posts:
-            # Rule 5a: Skip any post with an inline Telegram button (always an ad)
             if has_inline_button(message_el):
                 print(f"  Skipping post #{post_id} (inline Telegram button detected).")
                 last_post_id = post_id
@@ -605,7 +1023,6 @@ def sync_channel(channel_name, extension, state):
                 save_state(state)
                 continue
 
-            # Rule 5b: Conservative 2-tier classic ad filter
             is_ad, ad_reason = is_advertisement(text_div)
             if is_ad:
                 print(f"  Skipping post #{post_id} (ad filter: {ad_reason}).")
@@ -624,12 +1041,16 @@ def sync_channel(channel_name, extension, state):
                 save_state(state)
                 continue
 
+            # Expand acronyms into full spoken Hebrew before TTS
+            spoken_text = expand_acronyms(post_text, acronyms_db)
+
             local_file = f"temp_{channel_name}_{post_id}.mp3"
-            if not generate_fast_audio(post_text, local_file, SPEECH_SPEED):
+            if not generate_fast_audio(spoken_text, local_file, SPEECH_SPEED):
                 print(f"  Skipping post #{post_id} due to TTS error, stopping channel sync to retry later.")
                 break
 
-            yemot_filename = f"{next_file_num:03d}.mp3"
+            file_slot = next_file_num % MAX_FILES_PER_EXT
+            yemot_filename = f"{file_slot:03d}.mp3"
             status = "ERROR"
             try:
                 with open(local_file, "rb") as f:
@@ -654,7 +1075,7 @@ def sync_channel(channel_name, extension, state):
 
             if status == "OK":
                 last_post_id = post_id
-                next_file_num += 1
+                next_file_num = (file_slot + 1) % MAX_FILES_PER_EXT
                 ch_state["last_post_id"] = last_post_id
                 ch_state["next_file_num"] = next_file_num
                 save_state(state)
@@ -670,9 +1091,10 @@ def main():
     if should_skip_for_shabbat():
         return
 
+    acronyms_db = build_or_load_acronyms_db()
     state = load_state()
     for channel, ext in CHANNELS.items():
-        sync_channel(channel, ext, state)
+        sync_channel(channel, ext, state, acronyms_db)
     save_state(state)
 
 
