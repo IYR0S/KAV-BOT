@@ -13,7 +13,7 @@ from gtts import gTTS
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
-SPEECH_SPEED = 1.3
+SPEECH_SPEED = 1.3529
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 ACRONYMS_DB_FILE = "acronyms_db.json"
@@ -788,8 +788,12 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
         subprocess.run(
             [
                 "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
-                "-filter:a", f"atempo={speed},afade=t=in:st=0:d=0.03,apad=pad_dur=0.15",
-                "-ar", "8000", "-ac", "1", "-vn", output_file,
+                "-filter:a", ("afade=t=in:st=0:d=0.03,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
+                             "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,aformat=sample_fmts=s16,"
+                             "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
+                             "aformat=sample_fmts=s16,atrim=start_sample=200,asetpts=PTS-STARTPTS,"
+                             f"apad=pad_len=200,atempo={speed}"),
+                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
@@ -911,14 +915,14 @@ def rollover_extension_safely(extension, ch_state):
 
 
 def upload_to_yemot(local_file, extension, file_num):
-    yemot_filename = f"{file_num:03d}.mp3"
+    yemot_filename = f"{file_num:03d}.wav"
     with open(local_file, "rb") as f:
         resp = SESSION.post(
             "https://www.call2all.co.il/ym/api/UploadFile",
             data={
                 "token": f"{PHONE_NUMBER}:{PASSWORD}",
                 "path": f"ivr2:{extension}/{yemot_filename}",
-                "convertAudio": "1",
+                "convertAudio": "0",
             },
             files={"file": f},
             timeout=30,
@@ -1035,14 +1039,14 @@ def sync_channel(channel_name, extension, state, acronyms_db):
                     break
                 next_num = ch_state.get("next_file_num", 0)
 
-            local_audio = f"temp_{channel_name}_{post_id}.mp3"
+            local_audio = f"temp_{channel_name}_{post_id}.wav"
             try:
                 ok_audio = generate_structured_audio(expanded_lines, local_audio, speed=SPEECH_SPEED)
                 if not ok_audio:
                     raise RuntimeError("Empty audio output")
 
                 if upload_to_yemot(local_audio, extension, next_num):
-                    print(f"  Uploaded {next_num:03d}.mp3 (post #{post_id})")
+                    print(f"  Uploaded {next_num:03d}.wav (post #{post_id})")
                     ch_state["next_file_num"] = next_num + 1
                     ch_state["last_post_id"] = post_id
                     seen_ids.add(post_id)
