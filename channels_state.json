@@ -302,8 +302,8 @@
     "tts_failures": {}
   },
   "barcamaniail": {
-    "last_post_id": 168334,
-    "next_file_num": 598,
+    "last_post_id": 168335,
+    "next_file_num": 599,
     "learned_endings": [],
     "recent_endings": [
       "אם השחקן הגדול ביותר בהיסטוריה אומר את זה מי יכול להתווכח",
@@ -335,9 +335,20 @@
       "עבירה אחת שסחט 6 עבירות שביצע ציון 7 3",
       "6 עבירות שביצע ציון 7 3"
     ],
-    "seen_post_ids": [],
-    "recent_fingerprints": [],
-    "tts_failures": {}
+    "seen_post_ids": [
+      168335
+    ],
+    "recent_fingerprints": [
+      "טרי מהתנור"
+    ],
+    "tts_failures": {},
+    "learned_inline_endings": [],
+    "ending_window_20": [
+      []
+    ],
+    "last_lines_5": [
+      "טרי מהתנור"
+    ]
   },
   "BarcaOnlineChannel": {
     "last_post_id": 123321,
