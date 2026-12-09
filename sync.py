@@ -1,3 +1,6 @@
+from array import array
+import wave
+import sys
 import os
 import re
 import json
@@ -673,50 +676,75 @@ def format_line_for_tts(line):
         return ""
     text = re.sub(r'\s*[|•]\s*', ', ', text)
     text = re.sub(r'\s+[–—-]\s+', ', ', text)
-    text = re.sub(r':(?=\S)', ': ', text)
+    text = re.sub(r'(?<!\d):(?=\S)', ': ', text)
     text = re.sub(r'([.,?!])(?=[^\s0-9])', r'\1 ', text)
     text = re.sub(r'\s+', ' ', text).strip()
-    if text and text[-1] not in ".?!:":
+    if text and text[-1] not in ".?!:,;…״”":
         text += "."
     return text
 
 
-def split_long_sentence_naturally(text, max_len=95):
-    if len(text) <= max_len:
-        return [text]
-
+def tokenize_for_speech(text):
+    # gTTS limits each service request to 100 characters.
+    limit = gTTS.GOOGLE_TTS_MAX_CHARS
     parts = []
-    # First split by sentence punctuation while preserving punctuation
-    raw_sentences = re.split(r'(?<=[.?!:])\s+', text)
-    for sent in raw_sentences:
-        sent = sent.strip()
-        if not sent:
+    while len(text) > limit:
+        window = text[:limit + 1]
+        cut = 0
+        for marks in (r'[.!?…]', r'[,;:،؛—–]'):
+            boundaries = list(re.finditer(marks + r'["”»)]*(?=\s)', window))
+            if boundaries:
+                cut = boundaries[-1].end()
+                break
+        if not cut:
+            cut = window.rfind(" ")
+            if cut <= 0:
+                cut = limit
+        parts.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        parts.append(text)
+    return parts
+
+
+def soften_phone_audio(output_file):
+    # Work on the final 8 kHz mono PCM, after changing the speech tempo.
+    with wave.open(output_file, "rb") as source:
+        params = source.getparams()
+        samples = array("h")
+        samples.frombytes(source.readframes(params.nframes))
+    if sys.byteorder != "little":
+        samples.byteswap()
+
+    block_size = 80  # 10 ms
+    fade_size = 120  # 15 ms
+    quiet_start = None
+    for offset in range(0, len(samples) + block_size, block_size):
+        block = samples[offset:offset + block_size]
+        if block and sum(value * value for value in block) < block_size * 45**2:
+            if quiet_start is None:
+                quiet_start = offset
             continue
-        if len(sent) <= max_len:
-            parts.append(sent)
-            continue
-        # Next split by comma
-        clauses = re.split(r'(?<=,)\s+', sent)
-        buf = ""
-        for cl in clauses:
-            if not buf:
-                buf = cl
-            elif len(buf) + 1 + len(cl) <= max_len:
-                buf += " " + cl
-            else:
-                parts.append(buf)
-                buf = cl
-        if buf:
-            # If still too long without any punctuation, break on space near max_len
-            while len(buf) > max_len:
-                cut = buf.rfind(" ", 0, max_len)
-                if cut == -1:
-                    cut = max_len
-                parts.append(buf[:cut].strip())
-                buf = buf[cut:].strip()
-            if buf:
-                parts.append(buf)
-    return [p for p in parts if p]
+        if quiet_start is not None and offset - quiet_start >= 6 * block_size:
+            end = min(offset, len(samples))
+            for index in range(quiet_start, end):
+                gain = 0.0
+                if quiet_start and index - quiet_start < fade_size:
+                    gain = 1.0 - (index - quiet_start) / (fade_size - 1)
+                if end < len(samples) and end - index <= fade_size:
+                    gain = 1.0 - (end - index - 1) / (fade_size - 1)
+                samples[index] = round(samples[index] * gain)
+        quiet_start = None
+
+    fade_in = min(240, len(samples))  # 30 ms
+    for index in range(fade_in):
+        samples[index] = round(samples[index] * index / 239)
+
+    if sys.byteorder != "little":
+        samples.byteswap()
+    with wave.open(output_file, "wb") as result:
+        result.setparams(params)
+        result.writeframes(samples.tobytes())
 
 
 def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
@@ -765,12 +793,9 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
     try:
         seg_idx = 0
         for line_i, line_text in enumerate(bounded_lines):
-            sub_chunks = split_long_sentence_naturally(line_text, max_len=95)
-            # Combine sub_chunks into clean gTTS text for this line so pauses follow punctuation
-            clean_line_text = " ".join(sub_chunks)
             seg_file = f"temp_seg_{os.getpid()}_{seg_idx}.mp3"
             seg_idx += 1
-            tts = gTTS(text=clean_line_text, lang="iw")
+            tts = gTTS(text=line_text, lang="iw", tokenizer_func=tokenize_for_speech)
             tts.save(seg_file)
             temp_files.append(seg_file)
             concat_entries.append(seg_file)
@@ -792,13 +817,16 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
                              "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,aformat=sample_fmts=s16,"
                              "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
                              "aformat=sample_fmts=s16,atrim=start_sample=200,asetpts=PTS-STARTPTS,"
-                             f"apad=pad_len=200,atempo={speed}"),
+                             f"apad=pad_len=200,atempo={speed},aformat=sample_fmts=s16,"
+                             "highpass=f=240:p=2,lowpass=f=3450:p=2,"
+                             "agate=threshold=0.0025:ratio=1.8:attack=2:release=90:range=0.35"),
                 "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        soften_phone_audio(output_file)
         return os.path.exists(output_file) and os.path.getsize(output_file) > 0
     finally:
         for tf in temp_files:
