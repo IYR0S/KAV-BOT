@@ -587,8 +587,8 @@
     ]
   },
   "neto_sport": {
-    "last_post_id": 45164,
-    "next_file_num": 896,
+    "last_post_id": 45165,
+    "next_file_num": 897,
     "learned_endings": [],
     "recent_endings": [
       "דקה 49",
@@ -636,6 +636,20 @@
       "לואיס סוארס 25 ראפיניה 24",
       "עוד שני לילות של משחקים עדיין לפנינו מי יעלו למעלה",
       "סיטי במקום ה 10 באיירן מינכן במקום ה 16 ויונייטד במקום ה 17 בזמן שהניצחון של נאפולי מעלה אותן למקום ה 22 עוד שני לילות של משחקים עדיין לפנינו מי יעלו למעלה"
+    ],
+    "seen_post_ids": [
+      45165
+    ],
+    "recent_fingerprints": [
+      "לילה טוב"
+    ],
+    "tts_failures": {},
+    "learned_inline_endings": [],
+    "ending_window_20": [
+      []
+    ],
+    "last_lines_5": [
+      "לילה טוב"
     ]
   },
   "OlamoShelHacadur1": {
