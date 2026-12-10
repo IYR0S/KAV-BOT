@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       worker_url:
-        description: 'Cloudflare Worker base URL (e.g. https://geminiqin-yemot.xxxx.workers.dev)'
+        description: 'Cloudflare Worker base URL (e.g. https://geminiqin-yemot.rosentals123.workers.dev)'
         required: true
         type: string
       extension:
@@ -17,21 +17,31 @@ on:
         required: false
         default: false
         type: boolean
+      upload_tones:
+        description: 'If true, upload the 16 DTMF tone WAVs (00..15.wav) and ready.wav into the extension'
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   configure-extension:
     runs-on: ubuntu-latest
     steps:
-      - name: Configure or Inspect Yemot ext.ini
+      - name: Install requests
+        run: pip install requests
+
+      - name: Configure Yemot Extension & Upload DTMF Tone Library
         env:
           YEMOT_NAME: ${{ secrets.NAME }}
           YEMOT_PASS: ${{ secrets.PASS }}
           WORKER_URL: ${{ inputs.worker_url }}
           EXTENSION: ${{ inputs.extension }}
           INSPECT_ONLY: ${{ inputs.inspect_only }}
+          UPLOAD_TONES: ${{ inputs.upload_tones }}
         run: |
           python3 - <<'EOF'
-          import json, os, sys, urllib.parse, urllib.request
+          import io, json, math, os, struct, sys, wave
+          import requests
 
           name = os.environ["YEMOT_NAME"].strip()
           passwd = os.environ["YEMOT_PASS"].strip()
@@ -41,16 +51,13 @@ jobs:
               worker_url = worker_url[:-len("/yemot")]
           ext = os.environ["EXTENSION"].strip().strip("/")
           inspect_only = os.environ.get("INSPECT_ONLY", "false").lower() == "true"
+          upload_tones = os.environ.get("UPLOAD_TONES", "true").lower() == "true"
+
+          API = "https://www.call2all.co.il/ym/api"
 
           def yemot_post(endpoint, params):
-              data = urllib.parse.urlencode(params).encode("utf-8")
-              req = urllib.request.Request(
-                  f"https://www.call2all.co.il/ym/api/{endpoint}",
-                  data=data,
-                  method="POST",
-              )
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  return json.loads(resp.read().decode("utf-8"))
+              r = requests.post(f"{API}/{endpoint}", data=params, timeout=25)
+              return r.json()
 
           if inspect_only:
               for path in ("ivr2:ext.ini", "ivr2:1/ext.ini", f"ivr2:{ext}/ext.ini", "ivr2:1/3/ext.ini"):
@@ -66,36 +73,96 @@ jobs:
           print(f"Target Yemot path: {what}")
           print(f"Target Worker URL: {worker_url}")
 
-          # 1. Verify Cloudflare Worker /health is reachable
-          health_url = f"{worker_url}/health"
+          # 1. Verify Cloudflare Worker /health
           try:
-              req = urllib.request.Request(health_url, headers={"User-Agent": "GeminiQin/1.0"})
-              with urllib.request.urlopen(req, timeout=15) as resp:
-                  health_body = resp.read().decode("utf-8", errors="replace").strip()
-                  print(f"Worker /health -> HTTP {resp.status}: {health_body}")
+              r = requests.get(f"{worker_url}/health", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+              print(f"Worker /health -> HTTP {r.status_code}: {r.text.strip()}")
           except Exception as e:
-              print(f"WARNING: Could not reach {health_url}: {e}")
+              print(f"WARNING: Could not reach worker /health: {e}")
 
-          # 2. Backup existing ext.ini (if any) in logs
-          try:
-              prev = yemot_post("GetTextFile", {"token": token, "what": what})
-              print("Previous ext.ini backup:", json.dumps(prev, ensure_ascii=False))
-          except Exception as e:
-              print(f"Previous ext.ini not found or unreadable (ok for new ext): {e}")
-
-          # 3. Upload new ext.ini for GeminiQin
+          # 2. Upload ext.ini
           ini_contents = (
               "type=api\n"
               f"api_link={worker_url}/yemot\n"
               "api_add_0=dtmf_msg\n"
           )
-          res = yemot_post(
-              "UploadTextFile",
-              {"token": token, "what": what, "contents": ini_contents},
-          )
-          print("UploadTextFile result:", json.dumps(res, ensure_ascii=False))
+          res = yemot_post("UploadTextFile", {"token": token, "what": what, "contents": ini_contents})
+          print("UploadTextFile ext.ini:", json.dumps(res, ensure_ascii=False))
           if res.get("responseStatus") != "OK":
               sys.exit(f"Failed to upload ext.ini: {res}")
+
+          # 3. Synthesize and upload 16 DTMF tone WAVs (00.wav..15.wav) + ready.wav (D*D beacon)
+          if upload_tones:
+              SAMPLE_RATE = 8000
+              ROW_FREQS = (697.0, 770.0, 852.0, 941.0)
+              COL_FREQS = (1209.0, 1336.0, 1477.0, 1633.0)
+              GRID = (
+                  ("1", "2", "3", "A"),
+                  ("4", "5", "6", "B"),
+                  ("7", "8", "9", "C"),
+                  ("*", "0", "#", "D"),
+              )
+              NIBBLE_TO_SYMBOL = "0123456789ABCD*#"
+              SYM_FREQS = {}
+              for r_idx, rf in enumerate(ROW_FREQS):
+                  for c_idx, cf in enumerate(COL_FREQS):
+                      SYM_FREQS[GRID[r_idx][c_idx]] = (rf, cf)
+
+              def synth_tone(sym, tone_ms=65, gap_ms=45):
+                  fr, fc = SYM_FREQS[sym]
+                  wr = 2.0 * math.pi * fr / SAMPLE_RATE
+                  wc = 2.0 * math.pi * fc / SAMPLE_RATE
+                  n_tone = (SAMPLE_RATE * tone_ms) // 1000
+                  n_gap = (SAMPLE_RATE * gap_ms) // 1000
+                  n_ramp = (SAMPLE_RATE * 3) // 1000
+                  amp = 0.38 * 32767.0
+                  out = []
+                  for i in range(n_tone):
+                      env = 1.0
+                      if i < n_ramp:
+                          env = i / float(n_ramp)
+                      elif i >= n_tone - n_ramp:
+                          env = (n_tone - 1 - i) / float(n_ramp)
+                      v = int(round(amp * env * (math.sin(wr * i) + math.sin(wc * i))))
+                      out.append(max(-32768, min(32767, v)))
+                  out.extend([0] * n_gap)
+                  return out
+
+              def to_wav_bytes(samples):
+                  buf = io.BytesIO()
+                  with wave.open(buf, "wb") as wf:
+                      wf.setnchannels(1)
+                      wf.setsampwidth(2)
+                      wf.setframerate(SAMPLE_RATE)
+                      wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+                  return buf.getvalue()
+
+              def upload_wav(filename, wav_bytes):
+                  yemot_path = f"ivr2:{ext}/{filename}"
+                  r = requests.post(
+                      f"{API}/UploadFile",
+                      data={"token": token, "path": yemot_path, "convertAudio": 1},
+                      files={"file": (filename, wav_bytes, "audio/wav")},
+                      timeout=30,
+                  )
+                  j = r.json()
+                  if j.get("responseStatus") != "OK":
+                      sys.exit(f"Failed uploading {yemot_path}: {j}")
+                  return j.get("responseStatus")
+
+              for idx, sym in enumerate(NIBBLE_TO_SYMBOL):
+                  fname = f"{idx:02d}.wav"
+                  samples = synth_tone(sym, tone_ms=65, gap_ms=45)
+                  st = upload_wav(fname, to_wav_bytes(samples))
+                  print(f"Uploaded {ext}/{fname} (sym={sym}): {st}")
+
+              # Upload ready.wav: 150ms silence + D * D ready beacon + 80ms silence
+              ready_samples = [0] * 1200
+              for sym in ("D", "*", "D"):
+                  ready_samples.extend(synth_tone(sym, tone_ms=65, gap_ms=45))
+              ready_samples.extend([0] * 640)
+              st = upload_wav("ready.wav", to_wav_bytes(ready_samples))
+              print(f"Uploaded {ext}/ready.wav (beacon D*D): {st}")
 
           # 4. Verify saved ext.ini
           verify = yemot_post("GetTextFile", {"token": token, "what": what})
