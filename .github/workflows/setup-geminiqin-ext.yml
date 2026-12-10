@@ -12,17 +12,23 @@ on:
         required: false
         default: '1/3'
         type: string
+      inspect_only:
+        description: 'If true, only read ext.ini files without modifying anything'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   configure-extension:
     runs-on: ubuntu-latest
     steps:
-      - name: Configure Yemot ext.ini for GeminiQin
+      - name: Configure or Inspect Yemot ext.ini
         env:
           YEMOT_NAME: ${{ secrets.NAME }}
           YEMOT_PASS: ${{ secrets.PASS }}
           WORKER_URL: ${{ inputs.worker_url }}
           EXTENSION: ${{ inputs.extension }}
+          INSPECT_ONLY: ${{ inputs.inspect_only }}
         run: |
           python3 - <<'EOF'
           import json, os, sys, urllib.parse, urllib.request
@@ -34,19 +40,7 @@ jobs:
           if worker_url.endswith("/yemot"):
               worker_url = worker_url[:-len("/yemot")]
           ext = os.environ["EXTENSION"].strip().strip("/")
-          what = f"ivr2:{ext}/ext.ini"
-
-          print(f"Target Yemot path: {what}")
-          print(f"Target Worker URL: {worker_url}")
-
-          # 1. Verify Cloudflare Worker /health is reachable
-          health_url = f"{worker_url}/health"
-          try:
-              with urllib.request.urlopen(health_url, timeout=15) as resp:
-                  health_body = resp.read().decode("utf-8", errors="replace").strip()
-                  print(f"Worker /health -> HTTP {resp.status}: {health_body}")
-          except Exception as e:
-              print(f"WARNING: Could not reach {health_url}: {e}")
+          inspect_only = os.environ.get("INSPECT_ONLY", "false").lower() == "true"
 
           def yemot_post(endpoint, params):
               data = urllib.parse.urlencode(params).encode("utf-8")
@@ -57,6 +51,30 @@ jobs:
               )
               with urllib.request.urlopen(req, timeout=20) as resp:
                   return json.loads(resp.read().decode("utf-8"))
+
+          if inspect_only:
+              for path in ("ivr2:ext.ini", "ivr2:1/ext.ini", f"ivr2:{ext}/ext.ini", "ivr2:1/3/ext.ini"):
+                  try:
+                      res = yemot_post("GetTextFile", {"token": token, "what": path})
+                      print(f"=== {path} ===")
+                      print(res.get("contents", res))
+                  except Exception as e:
+                      print(f"=== {path} ERROR: {e} ===")
+              sys.exit(0)
+
+          what = f"ivr2:{ext}/ext.ini"
+          print(f"Target Yemot path: {what}")
+          print(f"Target Worker URL: {worker_url}")
+
+          # 1. Verify Cloudflare Worker /health is reachable
+          health_url = f"{worker_url}/health"
+          try:
+              req = urllib.request.Request(health_url, headers={"User-Agent": "GeminiQin/1.0"})
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  health_body = resp.read().decode("utf-8", errors="replace").strip()
+                  print(f"Worker /health -> HTTP {resp.status}: {health_body}")
+          except Exception as e:
+              print(f"WARNING: Could not reach {health_url}: {e}")
 
           # 2. Backup existing ext.ini (if any) in logs
           try:
