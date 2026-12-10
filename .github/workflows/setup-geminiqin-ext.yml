@@ -80,18 +80,17 @@ jobs:
           except Exception as e:
               print(f"WARNING: Could not reach worker /health: {e}")
 
-          # 2. Upload ext.ini
+          # 2. Upload clean ext.ini (no invalid api_add_0)
           ini_contents = (
               "type=api\n"
               f"api_link={worker_url}/yemot\n"
-              "api_add_0=dtmf_msg\n"
           )
           res = yemot_post("UploadTextFile", {"token": token, "what": what, "contents": ini_contents})
           print("UploadTextFile ext.ini:", json.dumps(res, ensure_ascii=False))
           if res.get("responseStatus") != "OK":
               sys.exit(f"Failed to upload ext.ini: {res}")
 
-          # 3. Synthesize and upload 16 DTMF tone WAVs (00.wav..15.wav) + ready.wav (D*D beacon)
+          # 3. Synthesize and upload 16 GSM-hardened DTMF tone WAVs (00.wav..15.wav) + ready.wav (D*D)
           if upload_tones:
               SAMPLE_RATE = 8000
               ROW_FREQS = (697.0, 770.0, 852.0, 941.0)
@@ -108,15 +107,16 @@ jobs:
                   for c_idx, cf in enumerate(COL_FREQS):
                       SYM_FREQS[GRID[r_idx][c_idx]] = (rf, cf)
 
-              def synth_tone(sym, tone_ms=65, gap_ms=45):
+              def synth_tone(sym, lead_ms=15, tone_ms=95, trail_ms=70):
                   fr, fc = SYM_FREQS[sym]
                   wr = 2.0 * math.pi * fr / SAMPLE_RATE
                   wc = 2.0 * math.pi * fc / SAMPLE_RATE
+                  n_lead = (SAMPLE_RATE * lead_ms) // 1000
                   n_tone = (SAMPLE_RATE * tone_ms) // 1000
-                  n_gap = (SAMPLE_RATE * gap_ms) // 1000
+                  n_trail = (SAMPLE_RATE * trail_ms) // 1000
                   n_ramp = (SAMPLE_RATE * 3) // 1000
-                  amp = 0.38 * 32767.0
-                  out = []
+                  amp = 0.42 * 32767.0
+                  out = [0] * n_lead
                   for i in range(n_tone):
                       env = 1.0
                       if i < n_ramp:
@@ -125,7 +125,7 @@ jobs:
                           env = (n_tone - 1 - i) / float(n_ramp)
                       v = int(round(amp * env * (math.sin(wr * i) + math.sin(wc * i))))
                       out.append(max(-32768, min(32767, v)))
-                  out.extend([0] * n_gap)
+                  out.extend([0] * n_trail)
                   return out
 
               def to_wav_bytes(samples):
@@ -152,14 +152,14 @@ jobs:
 
               for idx, sym in enumerate(NIBBLE_TO_SYMBOL):
                   fname = f"{idx:02d}.wav"
-                  samples = synth_tone(sym, tone_ms=65, gap_ms=45)
+                  samples = synth_tone(sym, lead_ms=15, tone_ms=95, trail_ms=70)
                   st = upload_wav(fname, to_wav_bytes(samples))
-                  print(f"Uploaded {ext}/{fname} (sym={sym}): {st}")
+                  print(f"Uploaded {ext}/{fname} (sym={sym}, 95ms+85ms): {st}")
 
-              # Upload ready.wav: 150ms silence + D * D ready beacon + 80ms silence
+              # Upload ready.wav: 150ms silence + D * D ready beacon (95ms+85ms) + 80ms silence
               ready_samples = [0] * 1200
               for sym in ("D", "*", "D"):
-                  ready_samples.extend(synth_tone(sym, tone_ms=65, gap_ms=45))
+                  ready_samples.extend(synth_tone(sym, lead_ms=15, tone_ms=95, trail_ms=70))
               ready_samples.extend([0] * 640)
               st = upload_wav("ready.wav", to_wav_bytes(ready_samples))
               print(f"Uploaded {ext}/ready.wav (beacon D*D): {st}")
