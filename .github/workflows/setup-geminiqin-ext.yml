@@ -60,13 +60,35 @@ jobs:
               return r.json()
 
           if inspect_only:
-              for path in ("ivr2:ext.ini", "ivr2:1/ext.ini", f"ivr2:{ext}/ext.ini", "ivr2:1/3/ext.ini"):
+              for path in ("ivr2:ext.ini", "ivr2:1/ext.ini", f"ivr2:{ext}/ext.ini", "ivr2:1/2/ext.ini", "ivr2:1/3/ext.ini"):
                   try:
                       res = yemot_post("GetTextFile", {"token": token, "what": path})
                       print(f"=== {path} ===")
                       print(res.get("contents", res))
                   except Exception as e:
                       print(f"=== {path} ERROR: {e} ===")
+              for d in ("ivr2:1", "ivr2:1/3", "ivr2:Log"):
+                  try:
+                      res = yemot_post("GetIVR2Dir", {"token": token, "path": d})
+                      print(f"=== DIR {d} ===")
+                      dirs = [x.get("name") for x in res.get("dirs", [])]
+                      files = [(x.get("name"), x.get("size"), x.get("mtime")) for x in res.get("files", [])[-25:]]
+                      print("dirs:", dirs)
+                      print("files:", files)
+                  except Exception as e:
+                      print(f"=== DIR {d} ERROR: {e} ===")
+              # Check for any API error log files inside ivr2:Log or ivr2:1/3
+              try:
+                  res = yemot_post("GetIVR2Dir", {"token": token, "path": "ivr2:Log"})
+                  for f in res.get("files", [])[-10:]:
+                      fname = f.get("name", "")
+                      if "api" in fname.lower() or "error" in fname.lower() or "log" in fname.lower():
+                          txt = yemot_post("GetTextFile", {"token": token, "what": f"ivr2:Log/{fname}"})
+                          content = str(txt.get("contents", ""))
+                          print(f"=== LOG ivr2:Log/{fname} (tail) ===")
+                          print("\n".join(content.splitlines()[-25:]))
+              except Exception as e:
+                  print("Log read error:", e)
               sys.exit(0)
 
           what = f"ivr2:{ext}/ext.ini"
