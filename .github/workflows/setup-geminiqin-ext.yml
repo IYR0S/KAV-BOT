@@ -1,0 +1,85 @@
+name: Setup GeminiQin Yemot Extension
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_url:
+        description: 'Cloudflare Worker base URL (e.g. https://geminiqin-yemot.xxxx.workers.dev)'
+        required: true
+        type: string
+      extension:
+        description: 'Yemot extension path (default 1/3)'
+        required: false
+        default: '1/3'
+        type: string
+
+jobs:
+  configure-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure Yemot ext.ini for GeminiQin
+        env:
+          YEMOT_NAME: ${{ secrets.NAME }}
+          YEMOT_PASS: ${{ secrets.PASS }}
+          WORKER_URL: ${{ inputs.worker_url }}
+          EXTENSION: ${{ inputs.extension }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys, urllib.parse, urllib.request
+
+          name = os.environ["YEMOT_NAME"].strip()
+          passwd = os.environ["YEMOT_PASS"].strip()
+          token = f"{name}:{passwd}"
+          worker_url = os.environ["WORKER_URL"].strip().rstrip("/")
+          if worker_url.endswith("/yemot"):
+              worker_url = worker_url[:-len("/yemot")]
+          ext = os.environ["EXTENSION"].strip().strip("/")
+          what = f"ivr2:{ext}/ext.ini"
+
+          print(f"Target Yemot path: {what}")
+          print(f"Target Worker URL: {worker_url}")
+
+          # 1. Verify Cloudflare Worker /health is reachable
+          health_url = f"{worker_url}/health"
+          try:
+              with urllib.request.urlopen(health_url, timeout=15) as resp:
+                  health_body = resp.read().decode("utf-8", errors="replace").strip()
+                  print(f"Worker /health -> HTTP {resp.status}: {health_body}")
+          except Exception as e:
+              print(f"WARNING: Could not reach {health_url}: {e}")
+
+          def yemot_post(endpoint, params):
+              data = urllib.parse.urlencode(params).encode("utf-8")
+              req = urllib.request.Request(
+                  f"https://www.call2all.co.il/ym/api/{endpoint}",
+                  data=data,
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          # 2. Backup existing ext.ini (if any) in logs
+          try:
+              prev = yemot_post("GetTextFile", {"token": token, "what": what})
+              print("Previous ext.ini backup:", json.dumps(prev, ensure_ascii=False))
+          except Exception as e:
+              print(f"Previous ext.ini not found or unreadable (ok for new ext): {e}")
+
+          # 3. Upload new ext.ini for GeminiQin
+          ini_contents = (
+              "type=api\n"
+              f"api_link={worker_url}/yemot\n"
+              "api_add_0=dtmf_msg\n"
+          )
+          res = yemot_post(
+              "UploadTextFile",
+              {"token": token, "what": what, "contents": ini_contents},
+          )
+          print("UploadTextFile result:", json.dumps(res, ensure_ascii=False))
+          if res.get("responseStatus") != "OK":
+              sys.exit(f"Failed to upload ext.ini: {res}")
+
+          # 4. Verify saved ext.ini
+          verify = yemot_post("GetTextFile", {"token": token, "what": what})
+          print("Verified ext.ini:", json.dumps(verify, ensure_ascii=False))
+          EOF
