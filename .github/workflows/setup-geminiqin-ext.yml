@@ -95,6 +95,18 @@ jobs:
           print(f"Target Yemot path: {what}")
           print(f"Target Worker URL: {worker_url}")
 
+          # 0. Safety backup: if deploying to 1/1 and it currently has routing_ip (Gemini Deep), copy to 1/2 first!
+          if ext == "1/1":
+              cur_11 = yemot_post("GetTextFile", {"token": token, "what": "ivr2:1/1/ext.ini"})
+              cur_txt = str(cur_11.get("contents", ""))
+              if "routing_ip" in cur_txt:
+                  bk_res = yemot_post("UploadTextFile", {
+                      "token": token,
+                      "what": "ivr2:1/2/ext.ini",
+                      "contents": cur_txt,
+                  })
+                  print("Backed up old 1/1 (Gemini Deep) to 1/2/ext.ini:", json.dumps(bk_res, ensure_ascii=False))
+
           # 1. Verify Cloudflare Worker /health
           try:
               r = requests.get(f"{worker_url}/health", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
@@ -102,10 +114,11 @@ jobs:
           except Exception as e:
               print(f"WARNING: Could not reach worker /health: {e}")
 
-          # 2. Upload clean ext.ini (no invalid api_add_0)
+          # 2. Upload clean ext.ini
           ini_contents = (
               "type=api\n"
               f"api_link={worker_url}/yemot\n"
+              "title=Gemini\n"
           )
           res = yemot_post("UploadTextFile", {"token": token, "what": what, "contents": ini_contents})
           print("UploadTextFile ext.ini:", json.dumps(res, ensure_ascii=False))
