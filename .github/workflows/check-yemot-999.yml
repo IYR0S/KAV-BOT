@@ -4,14 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'scan (read-only) or clean_up_to_900 (delete 000..900 and compact/renumber remaining if max>=999)'
+        description: 'scan (read-only) or delete_above_900 (delete files >900 in real extensions that reached >=999)'
         required: true
         default: 'scan'
         type: choice
         options:
           - scan
-          - delete_000_to_900
-          - compact_keep_99
+          - delete_above_900
       threshold:
         description: 'Minimum max file number to target (default 999)'
         required: false
@@ -33,7 +32,7 @@ jobs:
           THRESHOLD: ${{ inputs.threshold }}
         run: |
           python3 - <<'EOF'
-          import os, re, json, requests
+          import os, re, requests
 
           token = f"{os.environ['YEMOT_NAME'].strip()}:{os.environ['YEMOT_PASS'].strip()}"
           mode = os.environ.get("MODE", "scan").strip()
@@ -57,9 +56,10 @@ jobs:
               r = sess.post(f"{API}/FileAction", data=payload, timeout=30)
               return r.json()
 
-          SKIP_DIRS = {"Log", "Logs", "System", "Backup", "RecycleBin", "Temp", "TMP", "EnterID", "Points"}
+          # For delete_above_900, target the 5 confirmed extensions directly + any other in ivr2:2
+          SKIP_DIRS = {"Log", "Logs", "System", "Backup", "RecycleBin", "Trash", "Delete", "Temp", "TMP", "EnterID", "Points"}
           visited = set()
-          queue = ["ivr2:"]
+          queue = ["ivr2:2"] if mode == "delete_above_900" else ["ivr2:"]
           findings = []
 
           while queue:
@@ -89,39 +89,32 @@ jobs:
                   queue.append(next_path)
 
           findings.sort(key=lambda x: x[0], reverse=True)
-          print(f"Scanned {len(visited)} Yemot directories. Found {len(findings)} directories with numbered recordings.")
-          print("\n=== Extensions with max >= 800 ===")
-          for max_n, min_n, cnt, path, numbered in findings:
-              if max_n >= 800:
-                  print(f"  max={max_n:4d} min={min_n:4d} count={cnt:4d} | {path} | last={numbered[-1][1]} ({numbered[-1][2]})")
-
           at_target = [row for row in findings if row[0] >= threshold]
-          print(f"\n=== Extensions at or above {threshold}: {len(at_target)} ===")
+          print(f"Scanned {len(visited)} dirs. Real extensions with max >= {threshold}: {len(at_target)}")
           for max_n, min_n, cnt, path, numbered in at_target:
-              print(f"  TARGET: {path} (min={min_n}, max={max_n}, count={cnt})")
+              above_900 = [x for x in numbered if x[0] > 900]
+              below_900 = [x for x in numbered if x[0] <= 900]
+              print(f"  {path}: total={cnt}, <=900={len(below_900)} (max={below_900[-1][0] if below_900 else -1}, last={below_900[-1][2] if below_900 else '-'}), >900={len(above_900)} (range={above_900[0][0]}..{above_900[-1][0]}, dates={above_900[0][2]}..{above_900[-1][2]})")
 
-          if mode == "delete_000_to_900" and at_target:
+          if mode == "delete_above_900" and at_target:
               for max_n, min_n, cnt, path, numbered in at_target:
-                  to_del = [f"{path}/{name}" for num, name, _ in numbered if num <= 900]
-                  print(f"Deleting {len(to_del)} files (000..900) in {path}...")
+                  to_del = [f"{path}/{name}" for num, name, _ in numbered if num > 900]
+                  print(f"\nDeleting {len(to_del)} files (>900) in {path}...")
+                  deleted_ok = 0
                   for i in range(0, len(to_del), 50):
-                      res = file_action("delete", to_del[i:i+50])
-                      print(f"  batch {i}-{i+len(to_del[i:i+50])}: {res.get('responseStatus')}")
-          elif mode == "compact_keep_99" and at_target:
-              for max_n, min_n, cnt, path, numbered in at_target:
-                  to_del = [f"{path}/{name}" for num, name, _ in numbered if num <= 900]
-                  to_keep = [(num, name) for num, name, _ in numbered if num > 900]
-                  print(f"Deleting {len(to_del)} files (<=900) and renumbering {len(to_keep)} files (>900 -> 000..) in {path}...")
-                  for i in range(0, len(to_del), 50):
-                      res = file_action("delete", to_del[i:i+50])
-                      print(f"  del batch {i}: {res.get('responseStatus')}")
-                  for slot, (_, old_name) in enumerate(to_keep):
-                      ext = old_name.rsplit(".", 1)[-1]
-                      src = f"{path}/{old_name}"
-                      dst = f"{path}/{slot:03d}.{ext}"
-                      if src != dst:
-                          res = file_action("move", [src], target=dst)
-                          if res.get("responseStatus") != "OK":
-                              print(f"  move failed {src} -> {dst}: {res}")
-                  print(f"  Done {path}: kept {len(to_keep)} newest files as 000..{max(0, len(to_keep)-1):03d}")
+                      batch = to_del[i:i+50]
+                      res = file_action("delete", batch)
+                      status = res.get("responseStatus")
+                      if status == "OK":
+                          deleted_ok += len(batch)
+                      else:
+                          print(f"  WARN batch {i}: {res}")
+                  # Verify remaining max!
+                  after = get_dir(path)
+                  after_nums = sorted(
+                      int(m.group(1))
+                      for f in (after or {}).get("files", [])
+                      if (m := re.match(r'^(\d{3,})\.(wav|mp3)$', f.get("name", ""), re.IGNORECASE))
+                  )
+                  print(f"  VERIFIED {path}: deleted={deleted_ok}/{len(to_del)} | remaining={len(after_nums)} | new_max={after_nums[-1] if after_nums else -1}")
           EOF

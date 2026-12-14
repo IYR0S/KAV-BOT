@@ -854,7 +854,7 @@ def get_yemot_dir_files(extension):
         numbered = []
         for f in files:
             name = f.get("name", "")
-            m = re.match(r'^(\d{3})\.(wav|mp3)$', name, re.IGNORECASE)
+            m = re.match(r'^(\d{3,})\.(wav|mp3)$', name, re.IGNORECASE)
             if m:
                 numbered.append((int(m.group(1)), name))
         numbered.sort(key=lambda x: x[0])
