@@ -1,0 +1,127 @@
+name: Check and Clean Yemot 999 Extensions
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'scan (read-only) or clean_up_to_900 (delete 000..900 and compact/renumber remaining if max>=999)'
+        required: true
+        default: 'scan'
+        type: choice
+        options:
+          - scan
+          - delete_000_to_900
+          - compact_keep_99
+      threshold:
+        description: 'Minimum max file number to target (default 999)'
+        required: false
+        default: '999'
+        type: string
+
+jobs:
+  yemot-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install requests
+        run: pip install requests
+
+      - name: Scan or clean Yemot extensions
+        env:
+          YEMOT_NAME: ${{ secrets.NAME }}
+          YEMOT_PASS: ${{ secrets.PASS }}
+          MODE: ${{ inputs.mode }}
+          THRESHOLD: ${{ inputs.threshold }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, json, requests
+
+          token = f"{os.environ['YEMOT_NAME'].strip()}:{os.environ['YEMOT_PASS'].strip()}"
+          mode = os.environ.get("MODE", "scan").strip()
+          threshold = int(os.environ.get("THRESHOLD", "999"))
+          API = "https://www.call2all.co.il/ym/api"
+          sess = requests.Session()
+
+          def get_dir(path):
+              r = sess.get(f"{API}/GetIVR2Dir", params={"token": token, "path": path}, timeout=25)
+              d = r.json()
+              if d.get("responseStatus") != "OK":
+                  return None
+              return d
+
+          def file_action(action, paths, target=None):
+              payload = {"token": token, "action": action}
+              for i, p in enumerate(paths):
+                  payload[f"what{i}"] = p
+              if target is not None:
+                  payload["target"] = target
+              r = sess.post(f"{API}/FileAction", data=payload, timeout=30)
+              return r.json()
+
+          SKIP_DIRS = {"Log", "Logs", "System", "Backup", "RecycleBin", "Temp", "TMP", "EnterID", "Points"}
+          visited = set()
+          queue = ["ivr2:"]
+          findings = []
+
+          while queue:
+              cur = queue.pop(0)
+              if cur in visited:
+                  continue
+              visited.add(cur)
+              data = get_dir(cur)
+              if not data:
+                  continue
+              files = data.get("files") or []
+              numbered = []
+              for f in files:
+                  name = f.get("name", "")
+                  m = re.match(r'^(\d{3,})\.(wav|mp3)$', name, re.IGNORECASE)
+                  if m:
+                      numbered.append((int(m.group(1)), name, f.get("mtime", "")))
+              if numbered:
+                  numbered.sort(key=lambda x: x[0])
+                  min_n, max_n, cnt = numbered[0][0], numbered[-1][0], len(numbered)
+                  findings.append((max_n, min_n, cnt, cur, numbered))
+              for sub in (data.get("dirs") or []):
+                  sname = sub.get("name", "")
+                  if not sname or sname in SKIP_DIRS or sname.startswith("."):
+                      continue
+                  next_path = f"ivr2:{sname}" if cur == "ivr2:" else f"{cur}/{sname}"
+                  queue.append(next_path)
+
+          findings.sort(key=lambda x: x[0], reverse=True)
+          print(f"Scanned {len(visited)} Yemot directories. Found {len(findings)} directories with numbered recordings.")
+          print("\n=== Extensions with max >= 800 ===")
+          for max_n, min_n, cnt, path, numbered in findings:
+              if max_n >= 800:
+                  print(f"  max={max_n:4d} min={min_n:4d} count={cnt:4d} | {path} | last={numbered[-1][1]} ({numbered[-1][2]})")
+
+          at_target = [row for row in findings if row[0] >= threshold]
+          print(f"\n=== Extensions at or above {threshold}: {len(at_target)} ===")
+          for max_n, min_n, cnt, path, numbered in at_target:
+              print(f"  TARGET: {path} (min={min_n}, max={max_n}, count={cnt})")
+
+          if mode == "delete_000_to_900" and at_target:
+              for max_n, min_n, cnt, path, numbered in at_target:
+                  to_del = [f"{path}/{name}" for num, name, _ in numbered if num <= 900]
+                  print(f"Deleting {len(to_del)} files (000..900) in {path}...")
+                  for i in range(0, len(to_del), 50):
+                      res = file_action("delete", to_del[i:i+50])
+                      print(f"  batch {i}-{i+len(to_del[i:i+50])}: {res.get('responseStatus')}")
+          elif mode == "compact_keep_99" and at_target:
+              for max_n, min_n, cnt, path, numbered in at_target:
+                  to_del = [f"{path}/{name}" for num, name, _ in numbered if num <= 900]
+                  to_keep = [(num, name) for num, name, _ in numbered if num > 900]
+                  print(f"Deleting {len(to_del)} files (<=900) and renumbering {len(to_keep)} files (>900 -> 000..) in {path}...")
+                  for i in range(0, len(to_del), 50):
+                      res = file_action("delete", to_del[i:i+50])
+                      print(f"  del batch {i}: {res.get('responseStatus')}")
+                  for slot, (_, old_name) in enumerate(to_keep):
+                      ext = old_name.rsplit(".", 1)[-1]
+                      src = f"{path}/{old_name}"
+                      dst = f"{path}/{slot:03d}.{ext}"
+                      if src != dst:
+                          res = file_action("move", [src], target=dst)
+                          if res.get("responseStatus") != "OK":
+                              print(f"  move failed {src} -> {dst}: {res}")
+                  print(f"  Done {path}: kept {len(to_keep)} newest files as 000..{max(0, len(to_keep)-1):03d}")
+          EOF
