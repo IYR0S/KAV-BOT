@@ -4,13 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'scan (read-only) or delete_above_900 (delete files >900 in real extensions that reached >=999)'
+        description: 'scan (read-only) or delete_above_900'
         required: true
         default: 'scan'
         type: choice
         options:
           - scan
           - delete_above_900
+      paths:
+        description: 'Optional comma-separated extension paths (e.g. 2/1/1/1,2/1/3/2) to skip full scan'
+        required: false
+        default: ''
+        type: string
       threshold:
         description: 'Minimum max file number to target (default 999)'
         required: false
@@ -29,23 +34,29 @@ jobs:
           YEMOT_NAME: ${{ secrets.NAME }}
           YEMOT_PASS: ${{ secrets.PASS }}
           MODE: ${{ inputs.mode }}
+          PATHS: ${{ inputs.paths }}
           THRESHOLD: ${{ inputs.threshold }}
         run: |
-          python3 - <<'EOF'
-          import os, re, requests
+          python3 -u - <<'EOF'
+          import os, re, time, requests
 
           token = f"{os.environ['YEMOT_NAME'].strip()}:{os.environ['YEMOT_PASS'].strip()}"
           mode = os.environ.get("MODE", "scan").strip()
+          explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
           threshold = int(os.environ.get("THRESHOLD", "999"))
           API = "https://www.call2all.co.il/ym/api"
           sess = requests.Session()
 
           def get_dir(path):
-              r = sess.get(f"{API}/GetIVR2Dir", params={"token": token, "path": path}, timeout=25)
-              d = r.json()
-              if d.get("responseStatus") != "OK":
-                  return None
-              return d
+              for attempt in range(3):
+                  try:
+                      r = sess.get(f"{API}/GetIVR2Dir", params={"token": token, "path": path}, timeout=45)
+                      d = r.json()
+                      return d if d.get("responseStatus") == "OK" else None
+                  except Exception as e:
+                      print(f"  get_dir retry {attempt+1} on {path}: {e}")
+                      time.sleep(2)
+              return None
 
           def file_action(action, paths, target=None):
               payload = {"token": token, "action": action}
@@ -53,68 +64,76 @@ jobs:
                   payload[f"what{i}"] = p
               if target is not None:
                   payload["target"] = target
-              r = sess.post(f"{API}/FileAction", data=payload, timeout=30)
-              return r.json()
+              for attempt in range(3):
+                  try:
+                      r = sess.post(f"{API}/FileAction", data=payload, timeout=60)
+                      return r.json()
+                  except Exception as e:
+                      print(f"  file_action retry {attempt+1}: {e}")
+                      time.sleep(2)
+              return {"responseStatus": "TIMEOUT"}
 
-          # For delete_above_900, target the 5 confirmed extensions directly + any other in ivr2:2
           SKIP_DIRS = {"Log", "Logs", "System", "Backup", "RecycleBin", "Trash", "Delete", "Temp", "TMP", "EnterID", "Points"}
-          visited = set()
-          queue = ["ivr2:2"] if mode == "delete_above_900" else ["ivr2:"]
           findings = []
 
-          while queue:
-              cur = queue.pop(0)
-              if cur in visited:
-                  continue
-              visited.add(cur)
-              data = get_dir(cur)
+          if explicit_paths:
+              target_dirs = [f"ivr2:{p}" if not p.startswith("ivr2:") else p for p in explicit_paths]
+          else:
+              visited, queue, target_dirs = set(), ["ivr2:"], []
+              while queue:
+                  cur = queue.pop(0)
+                  if cur in visited:
+                      continue
+                  visited.add(cur)
+                  target_dirs.append(cur)
+                  data = get_dir(cur)
+                  if not data:
+                      continue
+                  for sub in (data.get("dirs") or []):
+                      sname = sub.get("name", "")
+                      if not sname or sname in SKIP_DIRS or sname.startswith("."):
+                          continue
+                      queue.append(f"ivr2:{sname}" if cur == "ivr2:" else f"{cur}/{sname}")
+
+          for path in target_dirs:
+              data = get_dir(path)
               if not data:
                   continue
-              files = data.get("files") or []
               numbered = []
-              for f in files:
+              for f in (data.get("files") or []):
                   name = f.get("name", "")
                   m = re.match(r'^(\d{3,})\.(wav|mp3)$', name, re.IGNORECASE)
                   if m:
                       numbered.append((int(m.group(1)), name, f.get("mtime", "")))
               if numbered:
                   numbered.sort(key=lambda x: x[0])
-                  min_n, max_n, cnt = numbered[0][0], numbered[-1][0], len(numbered)
-                  findings.append((max_n, min_n, cnt, cur, numbered))
-              for sub in (data.get("dirs") or []):
-                  sname = sub.get("name", "")
-                  if not sname or sname in SKIP_DIRS or sname.startswith("."):
-                      continue
-                  next_path = f"ivr2:{sname}" if cur == "ivr2:" else f"{cur}/{sname}"
-                  queue.append(next_path)
+                  findings.append((numbered[-1][0], numbered[0][0], len(numbered), path, numbered))
 
           findings.sort(key=lambda x: x[0], reverse=True)
           at_target = [row for row in findings if row[0] >= threshold]
-          print(f"Scanned {len(visited)} dirs. Real extensions with max >= {threshold}: {len(at_target)}")
+          print(f"Checked {len(target_dirs)} dirs. Extensions with max >= {threshold}: {len(at_target)}")
           for max_n, min_n, cnt, path, numbered in at_target:
-              above_900 = [x for x in numbered if x[0] > 900]
-              below_900 = [x for x in numbered if x[0] <= 900]
-              print(f"  {path}: total={cnt}, <=900={len(below_900)} (max={below_900[-1][0] if below_900 else -1}, last={below_900[-1][2] if below_900 else '-'}), >900={len(above_900)} (range={above_900[0][0]}..{above_900[-1][0]}, dates={above_900[0][2]}..{above_900[-1][2]})")
+              above = [x for x in numbered if x[0] > 900]
+              below = [x for x in numbered if x[0] <= 900]
+              print(f"  {path}: total={cnt}, <=900={len(below)} (max={below[-1][0] if below else -1}), >900={len(above)} ({above[0][0]}..{above[-1][0]})")
 
           if mode == "delete_above_900" and at_target:
               for max_n, min_n, cnt, path, numbered in at_target:
                   to_del = [f"{path}/{name}" for num, name, _ in numbered if num > 900]
-                  print(f"\nDeleting {len(to_del)} files (>900) in {path}...")
+                  print(f"Deleting {len(to_del)} files (>900) in {path}...")
                   deleted_ok = 0
-                  for i in range(0, len(to_del), 50):
-                      batch = to_del[i:i+50]
+                  for i in range(0, len(to_del), 15):
+                      batch = to_del[i:i+15]
                       res = file_action("delete", batch)
-                      status = res.get("responseStatus")
-                      if status == "OK":
+                      if res.get("responseStatus") == "OK":
                           deleted_ok += len(batch)
                       else:
                           print(f"  WARN batch {i}: {res}")
-                  # Verify remaining max!
                   after = get_dir(path)
                   after_nums = sorted(
                       int(m.group(1))
                       for f in (after or {}).get("files", [])
                       if (m := re.match(r'^(\d{3,})\.(wav|mp3)$', f.get("name", ""), re.IGNORECASE))
                   )
-                  print(f"  VERIFIED {path}: deleted={deleted_ok}/{len(to_del)} | remaining={len(after_nums)} | new_max={after_nums[-1] if after_nums else -1}")
+                  print(f"VERIFIED {path}: deleted={deleted_ok}/{len(to_del)} | remaining={len(after_nums)} | new_max={after_nums[-1] if after_nums else -1}")
           EOF
