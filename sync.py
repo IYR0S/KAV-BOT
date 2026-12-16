@@ -4,11 +4,9 @@ import sys
 import os
 import re
 import json
-import math
 import time
 import shutil
 import subprocess
-import tempfile
 import requests
 from difflib import SequenceMatcher
 from datetime import datetime, timezone
@@ -710,22 +708,21 @@ def tokenize_for_speech(text):
 
 
 def soften_phone_audio(output_file):
-    """Apply only a tiny click-prevention fade at the file opening.
-
-    Do not silence quiet regions inside the recording: weak consonants and word endings
-    must remain intact, especially around joins between TTS chunks.
-    """
+    """Apply a very short opening fade only; never remove quiet speech inside audio."""
     with wave.open(output_file, "rb") as source:
         params = source.getparams()
         samples = array("h")
         samples.frombytes(source.readframes(params.nframes))
+
     if sys.byteorder != "little":
         samples.byteswap()
 
-    # 5 ms is enough to avoid a click without fading away the first syllable.
-    fade_in = min(40, len(samples))  # 5 ms at 8 kHz
-    for index in range(fade_in):
-        samples[index] = round(samples[index] * index / max(1, fade_in - 1))
+    # 5 ms at 8 kHz: prevents a click but is short enough not to swallow the opening syllable.
+    fade_in = min(40, len(samples))
+    if fade_in > 1:
+        denominator = fade_in - 1
+        for index in range(fade_in):
+            samples[index] = round(samples[index] * index / denominator)
 
     if sys.byteorder != "little":
         samples.byteswap()
@@ -751,101 +748,13 @@ def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
     )
 
 
-def _trim_tts_chunk_padding(samples, sample_rate=24000):
-    """Remove only long encoder/provider silence at the OUTER edges of one TTS chunk.
-
-    A short safety margin is retained around detected speech so weak Hebrew consonants,
-    initial syllables and final word endings are not cut. Silence inside a chunk is never
-    touched. If the detector is uncertain, the original audio is returned unchanged.
-    """
-    if not samples or sample_rate <= 0:
-        return samples
-
-    frame_samples = max(1, sample_rate // 200)  # 5 ms analysis windows
-    rms_values = []
-    for offset in range(0, len(samples), frame_samples):
-        frame = samples[offset:offset + frame_samples]
-        if not frame:
-            continue
-        mean_square = sum(int(value) * int(value) for value in frame) / len(frame)
-        rms_values.append(math.sqrt(mean_square))
-
-    # Too little audio or no meaningful signal: never guess where speech begins/ends.
-    if len(rms_values) < 8:
-        return samples
-    ordered = sorted(rms_values)
-    reference = ordered[min(len(ordered) - 1, int((len(ordered) - 1) * 0.95))]
-    threshold = max(35.0, min(90.0, reference * 0.008))
-    active = [value >= threshold for value in rms_values]
-
-    # Require at least two active 5 ms windows in a 20 ms span. This ignores isolated
-    # MP3 decoder ticks while still detecting quiet consonants and soft speech onsets.
-    first_active = None
-    for i in range(max(0, len(active) - 3)):
-        if sum(active[i:i + 4]) >= 2:
-            first_active = i
-            break
-
-    last_active = None
-    for i in range(len(active) - 4, -1, -1):
-        if sum(active[i:i + 4]) >= 2:
-            last_active = i + 3
-            break
-
-    if first_active is None or last_active is None or last_active < first_active:
-        return samples
-
-    # Keep a small guard on both sides of the actual speech. When the source contains
-    # only a tiny pause, this leaves it alone; long Google/MP3 chunk padding is reduced.
-    guard_samples = int(sample_rate * 0.020)  # 20 ms
-    speech_start = first_active * frame_samples
-    speech_end = min(len(samples), (last_active + 1) * frame_samples)
-    trim_start = max(0, speech_start - guard_samples)
-    trim_end = min(len(samples), speech_end + guard_samples)
-
-    # Only trim when there is clearly more than a very short natural boundary pause.
-    min_padding = int(sample_rate * 0.060)  # 60 ms
-    if trim_start < min_padding:
-        trim_start = 0
-    if len(samples) - trim_end < min_padding:
-        trim_end = len(samples)
-
-    if trim_end <= trim_start or trim_end - trim_start < int(sample_rate * 0.080):
-        return samples
-    return samples[trim_start:trim_end]
-
-
-def _crossfade_pcm_chunks(left, right, sample_rate=24000):
-    """Join two speech chunks with a short overlap instead of concatenating MP3 padding."""
-    if not left:
-        return array('h', right)
-    if not right:
-        return array('h', left)
-
-    overlap = min(int(sample_rate * 0.015), len(left), len(right))  # 15 ms
-    if overlap <= 0:
-        joined = array('h', left)
-        joined.extend(right)
-        return joined
-
-    joined = array('h', left[:-overlap])
-    denominator = overlap + 1
-    for i in range(overlap):
-        right_gain = (i + 1) / denominator
-        left_gain = 1.0 - right_gain
-        mixed = int(round(left[-overlap + i] * left_gain + right[i] * right_gain))
-        joined.append(max(-32768, min(32767, mixed)))
-    joined.extend(right[overlap:])
-    return joined
-
-
 def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
     formatted_lines = [format_line_for_tts(ln) for ln in lines if ln.strip()]
     formatted_lines = [ln for ln in formatted_lines if ln]
     if not formatted_lines:
         return False
 
-    # Keep the original maximum-length behavior unchanged.
+    # Preserve the original message-length policy and ordering.
     bounded_lines = []
     total_chars = 0
     for ln in formatted_lines:
@@ -860,95 +769,43 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
     if not bounded_lines:
         return False
 
-    source_rate = 24000
-    line_pause_samples = int(source_rate * LINE_PAUSE_SECONDS)
+    # IMPORTANT: gTTS itself calls tokenize_for_speech and requests the <=100-character
+    # chunks. Keep the original efficient arrangement: one MP3 per source line and ONE
+    # FFmpeg pass for the complete message, rather than starting FFmpeg for every chunk.
+    temp_files = []
+    concat_entries = []
+    silence_file = "temp_line_silence.mp3"
+    ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
 
-    # Each Google response is decoded to lossless PCM separately. The small leading and
-    # trailing provider/MP3 padding is trimmed with a speech-aware guard, then adjacent
-    # chunks from the SAME line are crossfaded. A deliberate pause is added only between
-    # separate source lines, never between chunks of one sentence.
-    with tempfile.TemporaryDirectory(prefix=f"kav_tts_{os.getpid()}_") as temp_dir:
-        complete_pcm = array('h')
-        chunk_number = 0
+    try:
+        for line_i, line_text in enumerate(bounded_lines):
+            seg_file = f"temp_seg_{os.getpid()}_{line_i}.mp3"
+            print(
+                f"  TTS line {line_i + 1}/{len(bounded_lines)} ({len(line_text)} chars)",
+                flush=True,
+            )
+            tts = gTTS(text=line_text, lang="iw", tokenizer_func=tokenize_for_speech)
+            tts.save(seg_file)
+            if not os.path.isfile(seg_file) or os.path.getsize(seg_file) < 128:
+                raise RuntimeError(f"Google TTS returned an empty segment for line {line_i + 1}")
+            temp_files.append(seg_file)
+            concat_entries.append(seg_file)
 
-        for line_index, line_text in enumerate(bounded_lines):
-            line_pcm = array('h')
-            chunks = tokenize_for_speech(line_text)
+            # Keep the original deliberate pause between separate source lines only.
+            # gTTS's internal split chunks within one line are not given extra silence.
+            if line_i < len(bounded_lines) - 1:
+                concat_entries.append(silence_file)
 
-            for chunk_index, chunk in enumerate(chunks):
-                mp3_path = os.path.join(
-                    temp_dir, f"line_{line_index:03d}_part_{chunk_index:03d}.mp3"
-                )
-                wav_path = os.path.join(
-                    temp_dir, f"line_{line_index:03d}_part_{chunk_index:03d}.wav"
-                )
-                tts = gTTS(text=chunk, lang="iw", tokenizer_func=tokenize_for_speech)
-                tts.save(mp3_path)
-                if not os.path.isfile(mp3_path) or os.path.getsize(mp3_path) < 128:
-                    raise RuntimeError(
-                        f"Google TTS returned an empty audio segment (line {line_index + 1}, part {chunk_index + 1})"
-                    )
+        list_file = f"temp_concat_{os.getpid()}.txt"
+        temp_files.append(list_file)
+        with open(list_file, "w", encoding="utf-8") as f:
+            for entry in concat_entries:
+                abs_path = os.path.abspath(entry).replace("'", "'\\''")
+                f.write(f"file '{abs_path}'\n")
 
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-                        "-i", mp3_path, "-vn", "-ac", "1", "-ar", str(source_rate),
-                        "-c:a", "pcm_s16le", wav_path,
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    timeout=60,
-                )
-
-                with wave.open(wav_path, "rb") as chunk_wav:
-                    if (
-                        chunk_wav.getnchannels() != 1
-                        or chunk_wav.getsampwidth() != 2
-                        or chunk_wav.getframerate() != source_rate
-                    ):
-                        raise RuntimeError("TTS chunk decoder returned an unexpected audio format")
-                    raw_samples = array('h')
-                    raw_samples.frombytes(chunk_wav.readframes(chunk_wav.getnframes()))
-
-                if sys.byteorder != "little":
-                    raw_samples.byteswap()
-                trimmed_samples = _trim_tts_chunk_padding(raw_samples, source_rate)
-                if not trimmed_samples:
-                    raise RuntimeError(
-                        f"TTS chunk contains no usable audio (line {line_index + 1}, part {chunk_index + 1})"
-                    )
-
-                if line_pcm:
-                    line_pcm = _crossfade_pcm_chunks(line_pcm, trimmed_samples, source_rate)
-                else:
-                    line_pcm = array('h', trimmed_samples)
-                chunk_number += 1
-
-            if line_pcm:
-                complete_pcm.extend(line_pcm)
-                if line_index < len(bounded_lines) - 1:
-                    complete_pcm.extend(array('h', [0]) * line_pause_samples)
-
-        if not complete_pcm or chunk_number == 0:
-            return False
-
-        joined_wav = os.path.join(temp_dir, "joined_24k.wav")
-        with wave.open(joined_wav, "wb") as joined_file:
-            joined_file.setnchannels(1)
-            joined_file.setsampwidth(2)
-            joined_file.setframerate(source_rate)
-            pcm_bytes = complete_pcm.tobytes()
-            if sys.byteorder != "little":
-                swapped = array('h')
-                swapped.frombytes(pcm_bytes)
-                swapped.byteswap()
-                pcm_bytes = swapped.tobytes()
-            joined_file.writeframes(pcm_bytes)
-
-        output_temp = os.path.join(temp_dir, "final.wav")
+        print("  Joining speech and converting once to phone WAV...", flush=True)
         audio_filter = (
-            "apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
+            "afade=t=in:st=0:d=0.005,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
             "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,"
             "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
             "aformat=sample_fmts=s16,asetpts=PTS-STARTPTS,apad=pad_len=200,"
@@ -958,8 +815,9 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
         subprocess.run(
             [
                 "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-i", joined_wav, "-filter:a", audio_filter,
-                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_temp,
+                "-f", "concat", "-safe", "0", "-i", list_file,
+                "-filter:a", audio_filter,
+                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
@@ -967,7 +825,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
             timeout=180,
         )
 
-        with wave.open(output_temp, "rb") as result:
+        with wave.open(output_file, "rb") as result:
             params = result.getparams()
             if (
                 params.nchannels != 1
@@ -977,10 +835,20 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
             ):
                 raise RuntimeError("Generated WAV is incomplete or has an unexpected format")
 
-        shutil.copyfile(output_temp, output_file)
-
-    soften_phone_audio(output_file)
-    return os.path.exists(output_file) and os.path.getsize(output_file) > 0
+        # Do not run a noise gate or trim the first 25 ms: both can cut weak syllables.
+        soften_phone_audio(output_file)
+        print(
+            f"  Audio ready: {len(bounded_lines)} lines, {os.path.getsize(output_file)} bytes",
+            flush=True,
+        )
+        return os.path.exists(output_file) and os.path.getsize(output_file) > 0
+    finally:
+        for tf in temp_files:
+            if os.path.exists(tf):
+                try:
+                    os.remove(tf)
+                except Exception:
+                    pass
 
 
 def get_yemot_dir_files(extension):
