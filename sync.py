@@ -100,6 +100,8 @@ CHANNELS = {
     "checkpointheb": "2/4/3",
     "CelebIL": "2/4/4",
     "OvadiaTubul": "2/4/5",
+    "pushiya_com": "3/1/0",
+    "SportiyaNews": "3/2/0",
 }
 
 LINK_PATTERN = re.compile(
