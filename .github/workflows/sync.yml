@@ -1,6 +1,8 @@
 name: Sync Telegram to Yemot
 
 on:
+  schedule:
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -35,9 +37,14 @@ jobs:
         run: python sync.py
 
       - name: Save state
+        if: ${{ !cancelled() }}
         run: |
-          rm -f temp_*.mp3
+          rm -f temp_*.mp3 temp_*.wav temp_seg_*.mp3 temp_concat_*.txt
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add channels_state.json last_shabbat_run.txt || true
-          git diff --staged --quiet || (git commit -m "Update state" && git pull --rebase && git push)
+          if ! git diff --staged --quiet; then
+            git commit -m "Update state"
+            git pull --rebase
+            git push
+          fi
