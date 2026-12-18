@@ -17,14 +17,14 @@ on:
         default: ''
         type: string
       workers:
-        description: 'Parallel worker threads for reset mode (default 4)'
+        description: 'Parallel worker threads for reset mode (default 1 - Yemot locks FileAction per account)'
         required: false
-        default: '4'
+        default: '1'
         type: string
       batch_size:
-        description: 'Files per FileAction delete request (default 25)'
+        description: 'Files per FileAction delete request (default 100)'
         required: false
-        default: '25'
+        default: '100'
         type: string
       reset_state:
         description: 'Reset next_file_num and last_post_id to 0 in channels_state.json after reset'
@@ -42,7 +42,7 @@ concurrency:
 jobs:
   yemot-reset:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -70,11 +70,13 @@ jobs:
           import time
           import requests
 
-          token = f"{os.environ['YEMOT_NAME'].strip()}:{os.environ['YEMOT_PASS'].strip()}"
+          yemot_name = os.environ["YEMOT_NAME"].strip()
+          yemot_pass = os.environ["YEMOT_PASS"].strip()
+          fallback_token = f"{yemot_name}:{yemot_pass}"
           mode = os.environ.get("MODE", "audit").strip()
           explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
-          workers = max(1, min(10, int(os.environ.get("WORKERS", "4"))))
-          batch_size = max(1, min(50, int(os.environ.get("BATCH_SIZE", "25"))))
+          workers = max(1, min(10, int(os.environ.get("WORKERS", "1"))))
+          batch_size = max(1, min(500, int(os.environ.get("BATCH_SIZE", "100"))))
           reset_state_flag = os.environ.get("RESET_STATE", "true").lower() == "true"
 
           API = "https://www.call2all.co.il/ym/api"
@@ -93,6 +95,31 @@ jobs:
           ext_to_channel = {ext.strip("/"): ch for ch, ext in channels_map.items()}
           print(f"Loaded {len(channels_map)} Telegram bot channels from sync.py.")
 
+          token_lock = threading.Lock()
+          session_token = fallback_token
+
+          def login_yemot():
+              global session_token
+              with token_lock:
+                  try:
+                      r = requests.get(
+                          f"{API}/Login",
+                          params={"username": yemot_name, "password": yemot_pass},
+                          timeout=30,
+                      )
+                      d = r.json()
+                      if d.get("responseStatus") == "OK" and d.get("token"):
+                          session_token = d["token"]
+                          print("Authenticated with Yemot session token via Login.")
+                          return session_token
+                      print(f"Login returned non-OK ({d.get('responseStatus')}); using direct token.")
+                  except Exception as e:
+                      print(f"Login error ({e}); using direct token.")
+                  session_token = fallback_token
+                  return session_token
+
+          login_yemot()
+
           tls = threading.local()
           def get_sess():
               if not hasattr(tls, "sess"):
@@ -102,11 +129,14 @@ jobs:
           def get_dir(path):
               for attempt in range(4):
                   try:
-                      r = get_sess().get(f"{API}/GetIVR2Dir", params={"token": token, "path": path}, timeout=45)
+                      r = get_sess().get(f"{API}/GetIVR2Dir", params={"token": session_token, "path": path}, timeout=45)
                       d = r.json()
                       if d.get("responseStatus") == "OK":
                           return d
-                      print(f"  get_dir non-OK on {path} (attempt {attempt+1}): {d.get('responseStatus')} {d.get('message', '')}")
+                      msg = str(d.get("message", ""))
+                      if "token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN":
+                          login_yemot()
+                      print(f"  get_dir non-OK on {path} (attempt {attempt+1}): {d.get('responseStatus')} {msg}")
                   except Exception as e:
                       print(f"  get_dir retry {attempt+1} on {path}: {e}")
                   time.sleep(2 * (attempt + 1))
@@ -120,20 +150,32 @@ jobs:
                       raise RuntimeError(f"SAFETY BLOCK: Refused to delete non-numeric-wav file: {fp}")
                   if fname.lower().startswith("m") or fname.lower().endswith(".ini"):
                       raise RuntimeError(f"SAFETY BLOCK: Refused to delete protected system file: {fp}")
-              payload = {"token": token, "action": "delete"}
+              payload = {"token": session_token, "action": "delete"}
               for i, p in enumerate(full_paths):
                   payload[f"what{i}"] = p
-              for attempt in range(4):
+              for attempt in range(3):
+                  t_req = time.time()
                   try:
-                      r = get_sess().post(f"{API}/FileAction", data=payload, timeout=90)
+                      r = get_sess().post(f"{API}/FileAction", data=payload, timeout=240)
+                      dt = time.time() - t_req
                       d = r.json()
                       if d.get("responseStatus") == "OK":
-                          return True, d
-                      print(f"  delete non-OK (n={len(full_paths)}, attempt {attempt+1}): {d}")
+                          return True, d, dt
+                      msg = str(d.get("message", ""))
+                      if "token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN":
+                          login_yemot()
+                          payload["token"] = session_token
+                          continue
+                      # If Yemot returned per-file reports, do NOT blindly retry already-deleted files
+                      if isinstance(d.get("reports"), list):
+                          print(f"  delete partial (n={len(full_paths)}, {dt:.1f}s): status={d.get('responseStatus')}")
+                          return False, d, dt
+                      print(f"  delete non-OK (n={len(full_paths)}, {dt:.1f}s, attempt {attempt+1}): {d}")
                   except Exception as e:
-                      print(f"  delete retry {attempt+1} (n={len(full_paths)}): {e}")
+                      dt = time.time() - t_req
+                      print(f"  delete retry {attempt+1} (n={len(full_paths)}, {dt:.1f}s): {e}")
                   time.sleep(2 * (attempt + 1))
-              return False, {"responseStatus": "FAILED"}
+              return False, {"responseStatus": "FAILED"}, 0.0
 
           def classify_files(files):
               numeric_wavs = []
@@ -206,36 +248,6 @@ jobs:
                   for ext, (ch, oth) in sorted(other_by_ext.items()):
                       print(f"  {ext} ({ch}): {oth}")
 
-              # Also scan the rest of ivr2: (outside SKIP_DIRS) to find any other extensions with numeric *.wav
-              if not explicit_paths:
-                  print("\n=== SCANNING OTHER EXTENSIONS OUTSIDE sync.py CHANNELS ===")
-                  known_set = set(ext_to_channel.keys())
-                  visited = set()
-                  queue = ["ivr2:"]
-                  extra_dirs_with_files = []
-                  while queue:
-                      cur = queue.pop(0)
-                      if cur in visited:
-                          continue
-                      visited.add(cur)
-                      data = get_dir(cur)
-                      if not data:
-                          continue
-                      rel = cur[len("ivr2:"):] if cur.startswith("ivr2:") else cur
-                      if rel and rel not in known_set:
-                          nw, ini, mf, oth = classify_files(data.get("files"))
-                          if nw or oth:
-                              extra_dirs_with_files.append((rel, len(nw), len(ini), len(mf), oth[:15], len(oth)))
-                      for sub in (data.get("dirs") or []):
-                          sname = sub.get("name", "")
-                          if not sname or sname in SKIP_DIRS or sname.startswith("."):
-                              continue
-                          nxt = f"ivr2:{sname}" if cur == "ivr2:" else f"{cur}/{sname}"
-                          queue.append(nxt)
-                  print(f"Visited {len(visited)} total Yemot dirs. Extra dirs outside CHANNELS with wav/other: {len(extra_dirs_with_files)}")
-                  for rel, c_nw, c_ini, c_m, oth_sample, oth_total in sorted(extra_dirs_with_files):
-                      print(f"  EXTRA {rel:16s}: numeric_wav={c_nw:4d}, ini={c_ini}, M*={c_m}, other({oth_total})={oth_sample}")
-
           elif mode == "reset":
               target_exts = explicit_paths if explicit_paths else list(ext_to_channel.keys())
               print(f"Starting SAFE RESET on {len(target_exts)} extensions (workers={workers}, batch_size={batch_size})...")
@@ -243,8 +255,10 @@ jobs:
 
               t0 = time.time()
               results = []
+              done_counter = 0
 
               def reset_one(ext):
+                  nonlocal done_counter
                   ch = ext_to_channel.get(ext, "?")
                   path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
                   data = get_dir(path)
@@ -253,7 +267,8 @@ jobs:
                   nw, ini, mf, oth = classify_files(data.get("files"))
                   before_protected = sorted(ini + mf + oth)
                   if not nw:
-                      print(f"  [SKIP] {ext:12s} ({ch}): already 0 numeric wavs (protected={len(before_protected)}, other={oth})")
+                      done_counter += 1
+                      print(f"  [{done_counter:2d}/{len(target_exts)}] [SKIP] {ext:12s} ({ch}): already 0 numeric wavs (M*={len(mf)}, other={oth})")
                       return {
                           "ext": ext, "ch": ch, "ok": True,
                           "initial_wav": 0, "deleted": 0, "remaining_wav": 0,
@@ -262,34 +277,26 @@ jobs:
 
                   t_ext = time.time()
                   full_targets = [f"{path}/{name}" for name in sorted(nw)]
-                  deleted_ok = 0
-                  failed_files = []
+                  batch_times = []
 
                   for i in range(0, len(full_targets), batch_size):
                       batch = full_targets[i:i + batch_size]
-                      ok, _ = file_action_delete(batch)
-                      if ok:
-                          deleted_ok += len(batch)
-                      else:
-                          # Retry in smaller sub-batches of 5
-                          for j in range(0, len(batch), 5):
-                              sub = batch[j:j + 5]
-                              ok2, _ = file_action_delete(sub)
-                              if ok2:
-                                  deleted_ok += len(sub)
-                              else:
-                                  failed_files.extend(sub)
+                      ok, _, dt = file_action_delete(batch)
+                      batch_times.append((len(batch), round(dt, 1), ok))
 
-                  # Verify directory after deletion
+                  # Verify directory after deletion and do up to 2 cleanup passes for any stragglers
                   after = get_dir(path)
                   if not after:
-                      return {"ext": ext, "ch": ch, "ok": False, "err": "verify get_dir failed", "initial_wav": len(nw), "deleted": deleted_ok}
+                      return {"ext": ext, "ch": ch, "ok": False, "err": "verify get_dir failed", "initial_wav": len(nw)}
                   after_nw, after_ini, after_mf, after_oth = classify_files(after.get("files"))
-                  # One final retry pass if any numeric wavs remain
-                  if after_nw:
+                  for retry_pass in range(2):
+                      if not after_nw:
+                          break
+                      sub_bs = min(25, batch_size)
+                      print(f"    Retry pass {retry_pass+1} on {ext}: {len(after_nw)} remaining...")
                       rem_targets = [f"{path}/{name}" for name in sorted(after_nw)]
-                      for j in range(0, len(rem_targets), 10):
-                          file_action_delete(rem_targets[j:j + 10])
+                      for j in range(0, len(rem_targets), sub_bs):
+                          file_action_delete(rem_targets[j:j + sub_bs])
                       after = get_dir(path)
                       after_nw, after_ini, after_mf, after_oth = classify_files((after or {}).get("files"))
 
@@ -297,10 +304,11 @@ jobs:
                   protected_intact = set(before_protected).issubset(set(after_protected))
                   ok_final = (len(after_nw) == 0 and protected_intact)
                   ext_sec = time.time() - t_ext
+                  done_counter += 1
                   print(
-                      f"  [{'OK' if ok_final else 'WARN'}] {ext:12s} ({ch:24s}): "
-                      f"before={len(nw):4d} -> remaining={len(after_nw):3d} ({ext_sec:.1f}s) | "
-                      f"ini={len(after_ini)}, M*={len(after_mf)}, other={after_oth} | intact={protected_intact}"
+                      f"  [{done_counter:2d}/{len(target_exts)}] [{'OK' if ok_final else 'WARN'}] {ext:12s} ({ch:24s}): "
+                      f"before={len(nw):4d} -> remaining={len(after_nw):3d} ({ext_sec:.1f}s, batches={batch_times}) | "
+                      f"M*={len(after_mf)}, other={after_oth} | intact={protected_intact}"
                   )
                   return {
                       "ext": ext, "ch": ch, "ok": ok_final,
@@ -310,9 +318,13 @@ jobs:
                       "protected_intact": protected_intact,
                   }
 
-              with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                  for res in ex.map(reset_one, target_exts):
-                      results.append(res)
+              if workers == 1:
+                  for ext in target_exts:
+                      results.append(reset_one(ext))
+              else:
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                      for res in ex.map(reset_one, target_exts):
+                          results.append(res)
 
               elapsed = time.time() - t0
               ok_exts = [r for r in results if r.get("ok")]
