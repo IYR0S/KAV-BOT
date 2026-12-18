@@ -260,6 +260,7 @@ jobs:
                           "ini": len(ini), "m": len(mf), "other": oth,
                       }
 
+                  t_ext = time.time()
                   full_targets = [f"{path}/{name}" for name in sorted(nw)]
                   deleted_ok = 0
                   failed_files = []
@@ -293,11 +294,12 @@ jobs:
                       after_nw, after_ini, after_mf, after_oth = classify_files((after or {}).get("files"))
 
                   after_protected = sorted(after_ini + after_mf + after_oth)
-                  protected_intact = (before_protected == after_protected)
+                  protected_intact = set(before_protected).issubset(set(after_protected))
                   ok_final = (len(after_nw) == 0 and protected_intact)
+                  ext_sec = time.time() - t_ext
                   print(
                       f"  [{'OK' if ok_final else 'WARN'}] {ext:12s} ({ch:24s}): "
-                      f"before={len(nw):4d} -> remaining={len(after_nw):3d} | "
+                      f"before={len(nw):4d} -> remaining={len(after_nw):3d} ({ext_sec:.1f}s) | "
                       f"ini={len(after_ini)}, M*={len(after_mf)}, other={after_oth} | intact={protected_intact}"
                   )
                   return {
