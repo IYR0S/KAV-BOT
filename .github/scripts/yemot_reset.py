@@ -51,14 +51,16 @@ def classify_files(files):
 
 
 class YemotClient:
-    def __init__(self, username, password):
+    def __init__(self, username, password, use_login=True):
         self.username = username
         self.password = password
+        self.use_login = use_login
         self.fallback_token = f"{username}:{password}"
         self.token = self.fallback_token
         self.token_lock = threading.Lock()
         self.tls = threading.local()
-        self.login()
+        if self.use_login:
+            self.login()
 
     def sess(self):
         if not hasattr(self.tls, "sess"):
@@ -96,7 +98,7 @@ class YemotClient:
                 if d.get("responseStatus") == "OK":
                     return d
                 msg = str(d.get("message", ""))
-                if "token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN":
+                if self.use_login and ("token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN"):
                     self.login()
                 print(f"  get_dir non-OK on {path} (attempt {attempt + 1}): {d.get('responseStatus')} {msg}")
             except Exception as e:
@@ -168,7 +170,11 @@ def main():
     ext_to_channel = {ext.strip("/"): ch for ch, ext in channels_map.items()}
     print(f"Loaded {len(channels_map)} Telegram bot channels from sync.py.")
 
-    client = YemotClient(os.environ["YEMOT_NAME"].strip(), os.environ["YEMOT_PASS"].strip())
+    client = YemotClient(
+        os.environ["YEMOT_NAME"].strip(),
+        os.environ["YEMOT_PASS"].strip(),
+        use_login=(mode != "audit"),
+    )
 
     if explicit_paths:
         target_exts = explicit_paths
