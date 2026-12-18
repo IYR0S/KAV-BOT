@@ -1,22 +1,19 @@
-from array import array
-import wave
-import sys
 import os
 import re
 import json
 import time
-import shutil
 import subprocess
 import requests
 from difflib import SequenceMatcher
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 from gtts import gTTS
 
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
-SPEECH_SPEED = 1.3529
+SPEECH_SPEED = 1.3
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 ACRONYMS_DB_FILE = "acronyms_db.json"
@@ -32,77 +29,98 @@ ENDING_LEARN_THRESHOLD = 5
 CONSECUTIVE_INLINE_THRESHOLD = 5
 LINE_PAUSE_SECONDS = 0.35
 
-CHANNELS = {
-    "N12_news_Israel": "2/1/0",
-    "Moshepargod": "2/1/1/1",
-    "GbmMDm": "2/1/1/2",
-    "amitsegal": "2/1/2/1/1",
-    "yinonews": "2/1/2/1/2",
-    "lieldaphna": "2/1/2/1/3",
-    "MichaelShemesh": "2/1/2/1/4",
-    "barakravid1": "2/1/2/1/5",
-    "kastelmoti14": "2/1/2/1/6",
-    "moriahdoron": "2/1/2/1/7",
-    "abualiexpress": "2/1/2/2/1",
-    "HallelBittonRosen": "2/1/2/2/2",
-    "amirbohbot": "2/1/2/2/3",
-    "Doron_Kadosh": "2/1/2/2/4",
-    "yosiyehoshua": "2/1/2/2/5",
-    "tzap1": "2/1/3/1",
-    "ZiratNews": "2/1/3/2",
-    "merkaz": "2/1/3/3",
-    "newsonlineils": "2/1/3/4",
-    "Newsssssss11": "2/1/3/5",
-    "merega_lerega": "2/1/3/6",
-    "idofootball": "2/2/1/0",
-    "barcamaniail": "2/2/1/1",
-    "BarcaOnlineChannel": "2/2/1/2",
-    "TikiTachles1": "2/2/1/3",
-    "madrid_behind": "2/2/1/5",
-    "realmadrid_il": "2/2/1/6",
-    "madridismoISR": "2/2/1/7",
-    "israelrealmadrid": "2/2/1/8",
-    "la_masiafcb": "2/2/1/9",
-    "antony4u": "2/2/2/0",
-    "neto_sport": "2/2/2/1",
-    "OlamoShelHacadur1": "2/2/2/2",
-    "israellivegoal": "2/2/2/3",
-    "Net_Football_on_Telegram": "2/2/2/4",
-    "Kaduregeland": "2/2/2/5",
-    "tfdchannel": "2/2/3/1",
-    "vilensikur": "2/2/3/2",
-    "HoleAlKaduregel": "2/2/3/3",
-    "sport5israel": "2/2/3/4",
-    "bengoldfriend_n12": "2/2/3/5",
-    "NBAstatistics1": "2/2/4/0",
-    "Nbalifetime": "2/2/4/1",
-    "deni_avdija_israel": "2/2/4/2",
-    "BasketballzoneIL": "2/2/4/3",
-    "basketballdell": "2/2/4/4",
-    "euroleageisraelgiboy": "2/2/4/5",
-    "IsraeliBasketbal": "2/2/4/6",
-    "pointsinthepaint": "2/2/4/7",
-    "DeniAvdijaUpdates": "2/2/4/8",
-    "OsimNBA": "2/2/4/9",
-    "AI_tg_il": "2/3/1/1",
-    "aiilnews": "2/3/1/2",
-    "ai_hebrew": "2/3/1/3",
-    "AI_Trick": "2/3/1/4",
-    "TechNewsHeb": "2/3/2/1",
-    "TechIL": "2/3/2/2",
-    "Y4PCfriends": "2/3/2/3",
-    "hitech_news_il": "2/3/2/4",
-    "RoyGsystem": "2/3/2/5",
-    "TGleaks_IL": "2/3/2/6",
-    "DT_Spotlight": "2/3/2/7",
-    "danielamram3": "2/4/1",
-    "Bidur": "2/4/2",
-    "checkpointheb": "2/4/3",
-    "CelebIL": "2/4/4",
-    "OvadiaTubul": "2/4/5",
-    "pushiya_com": "3/1/0",
-    "SportiyaNews": "3/2/0",
+CHANNEL_ENTRIES = [
+    ("N12_news_Israel", "2/1/0"),
+    ("Moshepargod", "2/1/1/1"),
+    ("GbmMDm", "2/1/1/2"),
+    ("amitsegal", "2/1/2/1/1"),
+    ("yinonews", "2/1/2/1/2"),
+    ("lieldaphna", "2/1/2/1/3"),
+    ("MichaelShemesh", "2/1/2/1/4"),
+    ("barakravid1", "2/1/2/1/5"),
+    ("kastelmoti14", "2/1/2/1/6"),
+    ("moriahdoron", "2/1/2/1/7"),
+    ("abualiexpress", "2/1/2/2/1"),
+    ("HallelBittonRosen", "2/1/2/2/2"),
+    ("amirbohbot", "2/1/2/2/3"),
+    ("Doron_Kadosh", "2/1/2/2/4"),
+    ("yosiyehoshua", "2/1/2/2/5"),
+    ("tzap1", "2/1/3/1"),
+    ("ZiratNews", "2/1/3/2"),
+    ("merkaz", "2/1/3/3"),
+    ("newsonlineils", "2/1/3/4"),
+    ("Newsssssss11", "2/1/3/5"),
+    ("merega_lerega", "2/1/3/6"),
+    ("idofootball", "2/2/1/0"),
+    ("barcamaniail", "2/2/1/1"),
+    ("BarcaOnlineChannel", "2/2/1/2"),
+    ("TikiTachles1", "2/2/1/3"),
+    ("madrid_behind", "2/2/1/5"),
+    ("realmadrid_il", "2/2/1/6"),
+    ("madridismoISR", "2/2/1/7"),
+    ("israelrealmadrid", "2/2/1/8"),
+    ("la_masiafcb", "2/2/1/9"),
+    ("antony4u", "2/2/2/0"),
+    ("neto_sport", "2/2/2/1"),
+    ("OlamoShelHacadur1", "2/2/2/2"),
+    ("israellivegoal", "2/2/2/3"),
+    ("Net_Football_on_Telegram", "2/2/2/4"),
+    ("Kaduregeland", "2/2/2/5"),
+    ("tfdchannel", "2/2/3/1"),
+    ("vilensikur", "2/2/3/2"),
+    ("HoleAlKaduregel", "2/2/3/3"),
+    ("sport5israel", "2/2/3/4"),
+    ("bengoldfriend_n12", "2/2/3/5"),
+    ("NBAstatistics1", "2/2/4/0"),
+    ("Nbalifetime", "2/2/4/1"),
+    ("deni_avdija_israel", "2/2/4/2"),
+    ("BasketballzoneIL", "2/2/4/3"),
+    ("basketballdell", "2/2/4/4"),
+    ("euroleageisraelgiboy", "2/2/4/5"),
+    ("IsraeliBasketbal", "2/2/4/6"),
+    ("pointsinthepaint", "2/2/4/7"),
+    ("DeniAvdijaUpdates", "2/2/4/8"),
+    ("OsimNBA", "2/2/4/9"),
+    ("AI_tg_il", "2/3/1/1"),
+    ("aiilnews", "2/3/1/2"),
+    ("ai_hebrew", "2/3/1/3"),
+    ("AI_Trick", "2/3/1/4"),
+    ("TechNewsHeb", "2/3/2/1"),
+    ("TechIL", "2/3/2/2"),
+    ("Y4PCfriends", "2/3/2/3"),
+    ("hitech_news_il", "2/3/2/4"),
+    ("RoyGsystem", "2/3/2/5"),
+    ("TGleaks_IL", "2/3/2/6"),
+    ("DT_Spotlight", "2/3/2/7"),
+    ("danielamram3", "2/4/1"),
+    ("Bidur", "2/4/2"),
+    ("checkpointheb", "2/4/3"),
+    ("CelebIL", "2/4/4"),
+    ("OvadiaTubul", "2/4/5"),
+    ("pushiya_com", "3/1/0"),
+    ("SportiyaNews", "3/2/0"),
+    ("SportiyaNews", "2/2/0"),
+]
+
+DROP_POST_PATTERNS_BY_TARGET = {
+    ("SportiyaNews", "2/2/0"): [re.compile(r'פוש\s+של')],
 }
+
+STRIP_LINE_PATTERNS_BY_TARGET = {
+    ("pushiya_com", "3/1/0"): [
+        re.compile(r'פוש\s+של'),
+        re.compile(r'כל\s+הפושים\s+בזמן\s+אמת'),
+    ],
+    ("SportiyaNews", "3/2/0"): [
+        re.compile(r'פוש\s+של'),
+        re.compile(r'כל\s+הפושים\s+בזמן\s+אמת'),
+    ],
+    ("SportiyaNews", "2/2/0"): [
+        re.compile(r'כל\s+הפושים\s+בזמן\s+אמת'),
+    ],
+}
+
+BIDI_CONTROL_PATTERN = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\ufe0f]')
 
 LINK_PATTERN = re.compile(
     r'(?:https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+|youtu\.be/\S+|bit\.ly/\S+|tinyurl\.com/\S+|wa\.me/\S+|@\w+|'
@@ -284,13 +302,19 @@ SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Mozilla/5.0"})
 
 
+def get_israel_now():
+    try:
+        return datetime.now(ZoneInfo("Asia/Jerusalem"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=2)))
+
+
 def is_shabbat_now():
-    now_utc = datetime.now(timezone.utc)
-    israel_hour = (now_utc.hour + 2) % 24
-    weekday = now_utc.weekday()
-    if weekday == 4 and israel_hour >= 16:
+    now_il = get_israel_now()
+    weekday = now_il.weekday()
+    if weekday == 4 and now_il.hour >= 16:
         return True
-    if weekday == 5 and israel_hour < 21:
+    if weekday == 5 and now_il.hour < 21:
         return True
     return False
 
@@ -315,7 +339,6 @@ def should_skip_for_shabbat():
 
 
 def load_or_build_acronyms():
-    db = dict(CORE_ACRONYMS)
     if os.path.exists(ACRONYMS_DB_FILE):
         try:
             with open(ACRONYMS_DB_FILE, "r", encoding="utf-8") as f:
@@ -410,7 +433,7 @@ def expand_acronyms(text, acronyms_db):
                     return pref + exp
         return token
 
-    pattern = re.compile(r'(?:[\u0590-\u05FF]+["״][\u0590-\u05FF]+|[\u0590-\u05FF]+[\'׳]|\b[A-Z]{2,5}\b)')
+    pattern = re.compile(r'(?:[\u0590-\u05FF]+["״][\u0590-\u05FF]+|[\u0590-\u05FF]+[\'׳]|[\u0590-\u05FF]*י-ם|\b[A-Z]{2,5}\b)')
     return pattern.sub(replace_token, text)
 
 
@@ -432,9 +455,8 @@ def save_state(state):
 
 
 def strip_emojis_and_symbols(text):
-    text = text.replace("\u200d", "").replace("\ufe0f", "").replace("\u200f", "").replace("\u200e", "")
-    text = text.replace("\u2066", "").replace("\u2067", "").replace("\u2068", "").replace("\u2069", "")
-    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,?!:;"\'״׳()\-–—|•\n]', ' ', text)
+    text = BIDI_CONTROL_PATTERN.sub("", text)
+    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,?!:;"\'״׳()\-–—|•%\n]', ' ', text)
     return text
 
 
@@ -442,7 +464,7 @@ def normalize_for_compare(text):
     text = LINK_PATTERN.sub(" ", text)
     text = TAG_PATTERN.sub(" ", text)
     text = strip_emojis_and_symbols(text)
-    text = re.sub(r'[.,?!:;"\'״׳()\-–—|•]', ' ', text)
+    text = re.sub(r'[.,?!:;"\'״׳()\-–—|•%]', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip().lower()
     return text
 
@@ -462,26 +484,37 @@ def has_inline_button(msg_wrap):
 
 
 def is_advertisement(raw_text):
-    lower_text = raw_text.lower()
+    clean_raw = BIDI_CONTROL_PATTERN.sub("", raw_text)
+    lower_text = clean_raw.lower()
     for phrase in DEFINITE_AD_PHRASES:
         if phrase in lower_text:
             return True, f"definite phrase: {phrase}"
     matched_categories = 0
     for pat in AD_CATEGORY_PATTERNS:
-        if pat.search(raw_text):
+        if pat.search(clean_raw):
             matched_categories += 1
     if matched_categories >= 2:
         return True, f"commercial categories matched: {matched_categories}"
     return False, ""
 
 
-def extract_clean_lines_from_html(msg_text_div):
+def should_drop_post_for_target(raw_text, channel_name, extension):
+    patterns = DROP_POST_PATTERNS_BY_TARGET.get((channel_name, extension), [])
+    if not patterns:
+        return False
+    clean_raw = BIDI_CONTROL_PATTERN.sub("", raw_text)
+    return any(pat.search(clean_raw) for pat in patterns)
+
+
+def extract_clean_lines_from_html(msg_text_div, channel_name=None, extension=None):
     soup_copy = BeautifulSoup(str(msg_text_div), "html.parser")
     for br in soup_copy.find_all("br"):
         br.replace_with("\n")
 
     raw_full_text = soup_copy.get_text()
     raw_lines = raw_full_text.split("\n")
+
+    target_strip_patterns = STRIP_LINE_PATTERNS_BY_TARGET.get((channel_name, extension), [])
 
     anchor_texts_with_href = set()
     for a in soup_copy.find_all("a", href=True):
@@ -492,8 +525,11 @@ def extract_clean_lines_from_html(msg_text_div):
 
     processed_lines = []
     for line in raw_lines:
-        orig_line = line.strip()
+        orig_line = BIDI_CONTROL_PATTERN.sub("", line).strip()
         if not orig_line:
+            continue
+
+        if any(pat.search(orig_line) for pat in target_strip_patterns):
             continue
 
         line_has_link = bool(LINK_PATTERN.search(orig_line))
@@ -501,10 +537,11 @@ def extract_clean_lines_from_html(msg_text_div):
 
         if not line_has_link:
             for a_txt in anchor_texts_with_href:
-                if a_txt and a_txt in orig_line:
+                clean_a_txt = BIDI_CONTROL_PATTERN.sub("", a_txt).strip()
+                if clean_a_txt and clean_a_txt in orig_line:
                     line_has_link = True
-                    if count_real_words(orig_line.replace(a_txt, " ")) <= 4:
-                        working = working.replace(a_txt, " ")
+                    if count_real_words(orig_line.replace(clean_a_txt, " ")) <= 4:
+                        working = working.replace(clean_a_txt, " ")
 
         working = strip_emojis_and_symbols(working)
         working = re.sub(r'[ \t]+', ' ', working).strip()
@@ -580,7 +617,7 @@ def strip_inline_suffix_from_line(line, suffix_norm):
     return new_line
 
 
-def apply_and_update_ending_learning(lines, ch_state, channel_name):
+def apply_and_update_ending_learning(lines, ch_state, target_label):
     learned_blocks = ch_state.setdefault("learned_endings", [])
     learned_inline = ch_state.setdefault("learned_inline_endings", [])
     ending_window = ch_state.setdefault("ending_window_20", [])
@@ -589,7 +626,6 @@ def apply_and_update_ending_learning(lines, ch_state, channel_name):
     if not lines:
         return lines
 
-    # Record link-free standalone ending candidates ONLY if there is content before them
     standalone_candidates = []
     if len(lines) >= 2:
         cand_1 = normalize_for_compare(lines[-1])
@@ -604,16 +640,14 @@ def apply_and_update_ending_learning(lines, ch_state, channel_name):
     if len(ending_window) > ENDING_WINDOW_SIZE:
         del ending_window[:-ENDING_WINDOW_SIZE]
 
-    # Rule A: 5 out of last 20 messages -> learn standalone ending block
     for cand in standalone_candidates:
         if cand in learned_blocks:
             continue
         occurrences = sum(1 for item in ending_window if cand in item)
         if occurrences >= ENDING_LEARN_THRESHOLD:
             learned_blocks.append(cand)
-            print(f"  Learned permanent block ending (5/20) for {channel_name}: {cand}")
+            print(f"  Learned permanent block ending (5/20) for {target_label}: {cand}")
 
-    # Rule B: 5 out of 5 consecutive messages -> even inline at end of same sentence
     last_line_norm = normalize_for_compare(lines[-1])
     last_lines_5.append(last_line_norm)
     if len(last_lines_5) > CONSECUTIVE_INLINE_THRESHOLD:
@@ -622,12 +656,10 @@ def apply_and_update_ending_learning(lines, ch_state, channel_name):
     if len(last_lines_5) == CONSECUTIVE_INLINE_THRESHOLD:
         common_suf = longest_common_word_suffix(last_lines_5)
         if is_valid_learnable_ending(common_suf) and common_suf not in learned_inline:
-            # Make sure it is not the entire message of all 5 posts
             if any(len(t.split()) > len(common_suf.split()) + 1 for t in last_lines_5):
                 learned_inline.append(common_suf)
-                print(f"  Learned permanent inline ending (5/5) for {channel_name}: {common_suf}")
+                print(f"  Learned permanent inline ending (5/5) for {target_label}: {common_suf}")
 
-    # Apply learned standalone blocks (remove trailing lines matching learned blocks)
     changed = True
     while changed and len(lines) >= 2:
         changed = False
@@ -643,7 +675,6 @@ def apply_and_update_ending_learning(lines, ch_state, channel_name):
             lines.pop()
             changed = True
 
-    # Apply learned inline endings (strip suffix from last line while keeping sentence)
     if lines and learned_inline:
         for suf in sorted(learned_inline, key=len, reverse=True):
             if normalize_for_compare(lines[-1]).endswith(suf):
@@ -681,56 +712,44 @@ def format_line_for_tts(line):
     text = re.sub(r'(?<!\d):(?=\S)', ': ', text)
     text = re.sub(r'([.,?!])(?=[^\s0-9])', r'\1 ', text)
     text = re.sub(r'\s+', ' ', text).strip()
-    if text and text[-1] not in ".?!:,;…״”":
+    if text and text[-1] not in ".?!:":
         text += "."
     return text
 
 
-def tokenize_for_speech(text):
-    # gTTS limits each service request to 100 characters.
-    limit = gTTS.GOOGLE_TTS_MAX_CHARS
+def split_long_sentence_naturally(text, max_len=95):
+    if len(text) <= max_len:
+        return [text]
+
     parts = []
-    while len(text) > limit:
-        window = text[:limit + 1]
-        cut = 0
-        for marks in (r'[.!?…]', r'[,;:،؛—–]'):
-            boundaries = list(re.finditer(marks + r'["”»)]*(?=\s)', window))
-            if boundaries:
-                cut = boundaries[-1].end()
-                break
-        if not cut:
-            cut = window.rfind(" ")
-            if cut <= 0:
-                cut = limit
-        parts.append(text[:cut].rstrip())
-        text = text[cut:].lstrip()
-    if text:
-        parts.append(text)
-    return parts
-
-
-def soften_phone_audio(output_file):
-    """Apply a very short opening fade only; never remove quiet speech inside audio."""
-    with wave.open(output_file, "rb") as source:
-        params = source.getparams()
-        samples = array("h")
-        samples.frombytes(source.readframes(params.nframes))
-
-    if sys.byteorder != "little":
-        samples.byteswap()
-
-    # 5 ms at 8 kHz: prevents a click but is short enough not to swallow the opening syllable.
-    fade_in = min(40, len(samples))
-    if fade_in > 1:
-        denominator = fade_in - 1
-        for index in range(fade_in):
-            samples[index] = round(samples[index] * index / denominator)
-
-    if sys.byteorder != "little":
-        samples.byteswap()
-    with wave.open(output_file, "wb") as result:
-        result.setparams(params)
-        result.writeframes(samples.tobytes())
+    raw_sentences = re.split(r'(?<=[.?!:])\s+', text)
+    for sent in raw_sentences:
+        sent = sent.strip()
+        if not sent:
+            continue
+        if len(sent) <= max_len:
+            parts.append(sent)
+            continue
+        clauses = re.split(r'(?<=,)\s+', sent)
+        buf = ""
+        for cl in clauses:
+            if not buf:
+                buf = cl
+            elif len(buf) + 1 + len(cl) <= max_len:
+                buf += " " + cl
+            else:
+                parts.append(buf)
+                buf = cl
+        if buf:
+            while len(buf) > max_len:
+                cut = buf.rfind(" ", 0, max_len)
+                if cut == -1:
+                    cut = max_len
+                parts.append(buf[:cut].strip())
+                buf = buf[cut:].strip()
+            if buf:
+                parts.append(buf)
+    return [p for p in parts if p]
 
 
 def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
@@ -756,7 +775,6 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
     if not formatted_lines:
         return False
 
-    # Preserve the original message-length policy and ordering.
     bounded_lines = []
     total_chars = 0
     for ln in formatted_lines:
@@ -771,30 +789,23 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
     if not bounded_lines:
         return False
 
-    # IMPORTANT: gTTS itself calls tokenize_for_speech and requests the <=100-character
-    # chunks. Keep the original efficient arrangement: one MP3 per source line and ONE
-    # FFmpeg pass for the complete message, rather than starting FFmpeg for every chunk.
     temp_files = []
     concat_entries = []
     silence_file = "temp_line_silence.mp3"
     ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
 
     try:
+        seg_idx = 0
         for line_i, line_text in enumerate(bounded_lines):
-            seg_file = f"temp_seg_{os.getpid()}_{line_i}.mp3"
-            print(
-                f"  TTS line {line_i + 1}/{len(bounded_lines)} ({len(line_text)} chars)",
-                flush=True,
-            )
-            tts = gTTS(text=line_text, lang="iw", tokenizer_func=tokenize_for_speech)
+            sub_chunks = split_long_sentence_naturally(line_text, max_len=95)
+            clean_line_text = " ".join(sub_chunks)
+            seg_file = f"temp_seg_{os.getpid()}_{seg_idx}.mp3"
+            seg_idx += 1
+            tts = gTTS(text=clean_line_text, lang="iw")
             tts.save(seg_file)
-            if not os.path.isfile(seg_file) or os.path.getsize(seg_file) < 128:
-                raise RuntimeError(f"Google TTS returned an empty segment for line {line_i + 1}")
             temp_files.append(seg_file)
             concat_entries.append(seg_file)
 
-            # Keep the original deliberate pause between separate source lines only.
-            # gTTS's internal split chunks within one line are not given extra silence.
             if line_i < len(bounded_lines) - 1:
                 concat_entries.append(silence_file)
 
@@ -805,43 +816,15 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
                 abs_path = os.path.abspath(entry).replace("'", "'\\''")
                 f.write(f"file '{abs_path}'\n")
 
-        print("  Joining speech and converting once to phone WAV...", flush=True)
-        audio_filter = (
-            "afade=t=in:st=0:d=0.005,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
-            "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,"
-            "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
-            "aformat=sample_fmts=s16,asetpts=PTS-STARTPTS,apad=pad_len=200,"
-            f"atempo={speed},aformat=sample_fmts=s16,"
-            "highpass=f=240:p=2,lowpass=f=3450:p=2"
-        )
         subprocess.run(
             [
-                "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "concat", "-safe", "0", "-i", list_file,
-                "-filter:a", audio_filter,
-                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
+                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
+                "-filter:a", f"atempo={speed},afade=t=in:st=0:d=0.03,apad=pad_dur=0.15",
+                "-ar", "8000", "-ac", "1", "-vn", output_file,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=180,
-        )
-
-        with wave.open(output_file, "rb") as result:
-            params = result.getparams()
-            if (
-                params.nchannels != 1
-                or params.sampwidth != 2
-                or params.framerate != 8000
-                or params.nframes < 800
-            ):
-                raise RuntimeError("Generated WAV is incomplete or has an unexpected format")
-
-        # Do not run a noise gate or trim the first 25 ms: both can cut weak syllables.
-        soften_phone_audio(output_file)
-        print(
-            f"  Audio ready: {len(bounded_lines)} lines, {os.path.getsize(output_file)} bytes",
-            flush=True,
+            stderr=subprocess.DEVNULL,
         )
         return os.path.exists(output_file) and os.path.getsize(output_file) > 0
     finally:
@@ -870,7 +853,7 @@ def get_yemot_dir_files(extension):
         numbered = []
         for f in files:
             name = f.get("name", "")
-            m = re.match(r'^(\d{3,})\.(wav|mp3)$', name, re.IGNORECASE)
+            m = re.match(r'^(\d{3})\.(wav|mp3)$', name, re.IGNORECASE)
             if m:
                 numbered.append((int(m.group(1)), name))
         numbered.sort(key=lambda x: x[0])
@@ -959,23 +942,27 @@ def rollover_extension_safely(extension, ch_state):
 
 
 def upload_to_yemot(local_file, extension, file_num):
-    yemot_filename = f"{file_num:03d}.wav"
-    with open(local_file, "rb") as f:
-        resp = SESSION.post(
-            "https://www.call2all.co.il/ym/api/UploadFile",
-            data={
-                "token": f"{PHONE_NUMBER}:{PASSWORD}",
-                "path": f"ivr2:{extension}/{yemot_filename}",
-                "convertAudio": "0",
-            },
-            files={"file": f},
-            timeout=30,
-        )
-    return resp.json().get("responseStatus") == "OK"
+    yemot_filename = f"{file_num:03d}.mp3"
+    try:
+        with open(local_file, "rb") as f:
+            resp = SESSION.post(
+                "https://www.call2all.co.il/ym/api/UploadFile",
+                data={
+                    "token": f"{PHONE_NUMBER}:{PASSWORD}",
+                    "path": f"ivr2:{extension}/{yemot_filename}",
+                    "convertAudio": "1",
+                },
+                files={"file": f},
+                timeout=30,
+            )
+        return resp.json().get("responseStatus") == "OK"
+    except Exception as e:
+        print(f"  Upload error on {extension}/{yemot_filename}: {e}")
+        return False
 
 
-def sync_channel(channel_name, extension, state, acronyms_db):
-    ch_state = state.setdefault(channel_name, {
+def sync_channel(channel_name, extension, state_key, state, acronyms_db):
+    ch_state = state.setdefault(state_key, {
         "last_post_id": 0,
         "next_file_num": 0,
         "seen_post_ids": [],
@@ -990,11 +977,12 @@ def sync_channel(channel_name, extension, state, acronyms_db):
     seen_ids = set(ch_state.setdefault("seen_post_ids", []))
     recent_fps = ch_state.setdefault("recent_fingerprints", [])
     tts_failures = ch_state.setdefault("tts_failures", {})
+    target_label = f"{channel_name} ({extension})"
 
     try:
         res = SESSION.get(f"https://t.me/s/{channel_name}", timeout=15)
         if res.status_code != 200:
-            print(f"HTTP {res.status_code} for {channel_name}")
+            print(f"HTTP {res.status_code} for {target_label}")
             return False
 
         soup = BeautifulSoup(res.text, "html.parser")
@@ -1031,7 +1019,7 @@ def sync_channel(channel_name, extension, state, acronyms_db):
             return False
 
         state_changed = False
-        print(f"Channel {channel_name} ({extension}): {len(new_posts)} new posts")
+        print(f"Channel {target_label}: {len(new_posts)} new posts")
 
         for post_id, wrap_div, text_div in new_posts:
             if post_id in seen_ids or post_id <= ch_state.get("last_post_id", 0):
@@ -1044,7 +1032,18 @@ def sync_channel(channel_name, extension, state, acronyms_db):
                 state_changed = True
                 continue
 
-            raw_full_text, lines = extract_clean_lines_from_html(text_div)
+            raw_full_text, lines = extract_clean_lines_from_html(
+                text_div,
+                channel_name=channel_name,
+                extension=extension,
+            )
+
+            if should_drop_post_for_target(raw_full_text, channel_name, extension):
+                print(f"  Skipping post #{post_id} (target drop rule matched for {extension})")
+                ch_state["last_post_id"] = post_id
+                seen_ids.add(post_id)
+                state_changed = True
+                continue
 
             is_ad, ad_reason = is_advertisement(raw_full_text)
             if is_ad:
@@ -1060,7 +1059,7 @@ def sync_channel(channel_name, extension, state, acronyms_db):
                 state_changed = True
                 continue
 
-            lines = apply_and_update_ending_learning(lines, ch_state, channel_name)
+            lines = apply_and_update_ending_learning(lines, ch_state, target_label)
             state_changed = True
 
             if not lines or count_real_words(" ".join(lines)) < 2:
@@ -1083,25 +1082,11 @@ def sync_channel(channel_name, extension, state, acronyms_db):
                     break
                 next_num = ch_state.get("next_file_num", 0)
 
-            local_audio = f"temp_{channel_name}_{post_id}.wav"
+            local_audio = f"temp_{state_key}_{post_id}.mp3"
             try:
                 ok_audio = generate_structured_audio(expanded_lines, local_audio, speed=SPEECH_SPEED)
                 if not ok_audio:
                     raise RuntimeError("Empty audio output")
-
-                if upload_to_yemot(local_audio, extension, next_num):
-                    print(f"  Uploaded {next_num:03d}.wav (post #{post_id})")
-                    ch_state["next_file_num"] = next_num + 1
-                    ch_state["last_post_id"] = post_id
-                    seen_ids.add(post_id)
-                    recent_fps.append(post_fingerprint)
-                    if len(recent_fps) > 10:
-                        del recent_fps[:-10]
-                    tts_failures.pop(str(post_id), None)
-                    state_changed = True
-                else:
-                    print(f"  Upload failed for post #{post_id}")
-                    break
             except Exception as e:
                 fails = tts_failures.get(str(post_id), 0) + 1
                 tts_failures[str(post_id)] = fails
@@ -1114,6 +1099,27 @@ def sync_channel(channel_name, extension, state, acronyms_db):
                     state_changed = True
                 else:
                     break
+                if os.path.exists(local_audio):
+                    try:
+                        os.remove(local_audio)
+                    except Exception:
+                        pass
+                continue
+
+            try:
+                if upload_to_yemot(local_audio, extension, next_num):
+                    print(f"  Uploaded {next_num:03d}.mp3 (post #{post_id})")
+                    ch_state["next_file_num"] = next_num + 1
+                    ch_state["last_post_id"] = post_id
+                    seen_ids.add(post_id)
+                    recent_fps.append(post_fingerprint)
+                    if len(recent_fps) > 10:
+                        del recent_fps[:-10]
+                    tts_failures.pop(str(post_id), None)
+                    state_changed = True
+                else:
+                    print(f"  Upload failed for post #{post_id}")
+                    break
             finally:
                 if os.path.exists(local_audio):
                     try:
@@ -1125,7 +1131,7 @@ def sync_channel(channel_name, extension, state, acronyms_db):
         return state_changed
 
     except Exception as e:
-        print(f"Error syncing {channel_name}: {e}")
+        print(f"Error syncing {target_label}: {e}")
         return False
 
 
@@ -1137,8 +1143,15 @@ def main():
     acronyms_db = load_or_build_acronyms()
     state = load_state()
 
-    for channel, ext in CHANNELS.items():
-        changed = sync_channel(channel, ext, state, acronyms_db)
+    seen_channel_names = set()
+    for channel, ext in CHANNEL_ENTRIES:
+        if channel in seen_channel_names:
+            state_key = f"{channel}__{ext.replace('/', '_')}"
+        else:
+            state_key = channel
+            seen_channel_names.add(channel)
+
+        changed = sync_channel(channel, ext, state_key, state, acronyms_db)
         if changed:
             save_state(state)
 
