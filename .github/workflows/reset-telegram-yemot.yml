@@ -1,0 +1,360 @@
+name: Audit and Reset Telegram Bot Yemot Extensions
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'audit (read-only full inventory) or reset (delete ONLY pure numeric *.wav in CHANNELS + reset state)'
+        required: true
+        default: 'audit'
+        type: choice
+        options:
+          - audit
+          - reset
+      paths:
+        description: 'Optional comma-separated extension paths (defaults to all CHANNELS in sync.py)'
+        required: false
+        default: ''
+        type: string
+      workers:
+        description: 'Parallel worker threads for reset mode (default 4)'
+        required: false
+        default: '4'
+        type: string
+      batch_size:
+        description: 'Files per FileAction delete request (default 25)'
+        required: false
+        default: '25'
+        type: string
+      reset_state:
+        description: 'Reset next_file_num and last_post_id to 0 in channels_state.json after reset'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ inputs.mode == 'reset' && 'sync-telegram-yemot' || 'audit-telegram-yemot' }}
+  cancel-in-progress: false
+
+jobs:
+  yemot-reset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Audit or Reset Yemot Telegram Extensions
+        env:
+          YEMOT_NAME: ${{ secrets.NAME }}
+          YEMOT_PASS: ${{ secrets.PASS }}
+          MODE: ${{ inputs.mode }}
+          PATHS: ${{ inputs.paths }}
+          WORKERS: ${{ inputs.workers }}
+          BATCH_SIZE: ${{ inputs.batch_size }}
+          RESET_STATE: ${{ inputs.reset_state }}
+        run: |
+          python3 -u - <<'EOF'
+          import ast
+          import concurrent.futures
+          import json
+          import os
+          import re
+          import threading
+          import time
+          import requests
+
+          token = f"{os.environ['YEMOT_NAME'].strip()}:{os.environ['YEMOT_PASS'].strip()}"
+          mode = os.environ.get("MODE", "audit").strip()
+          explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
+          workers = max(1, min(10, int(os.environ.get("WORKERS", "4"))))
+          batch_size = max(1, min(50, int(os.environ.get("BATCH_SIZE", "25"))))
+          reset_state_flag = os.environ.get("RESET_STATE", "true").lower() == "true"
+
+          API = "https://www.call2all.co.il/ym/api"
+          PURE_NUMERIC_WAV_RE = re.compile(r'^\d+\.wav$', re.IGNORECASE)
+          SKIP_DIRS = {"Log", "Logs", "System", "Backup", "RecycleBin", "Trash", "Delete", "Temp", "TMP", "EnterID", "Points"}
+
+          # Parse CHANNELS dictionary safely from sync.py without executing sync.py
+          with open("sync.py", "r", encoding="utf-8") as f:
+              tree = ast.parse(f.read(), filename="sync.py")
+          channels_map = {}
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "CHANNELS":
+                          channels_map = ast.literal_eval(node.value)
+          ext_to_channel = {ext.strip("/"): ch for ch, ext in channels_map.items()}
+          print(f"Loaded {len(channels_map)} Telegram bot channels from sync.py.")
+
+          tls = threading.local()
+          def get_sess():
+              if not hasattr(tls, "sess"):
+                  tls.sess = requests.Session()
+              return tls.sess
+
+          def get_dir(path):
+              for attempt in range(4):
+                  try:
+                      r = get_sess().get(f"{API}/GetIVR2Dir", params={"token": token, "path": path}, timeout=45)
+                      d = r.json()
+                      if d.get("responseStatus") == "OK":
+                          return d
+                      print(f"  get_dir non-OK on {path} (attempt {attempt+1}): {d.get('responseStatus')} {d.get('message', '')}")
+                  except Exception as e:
+                      print(f"  get_dir retry {attempt+1} on {path}: {e}")
+                  time.sleep(2 * (attempt + 1))
+              return None
+
+          def file_action_delete(full_paths):
+              # Belt-and-suspenders safety guard: NEVER allow deleting anything except pure digits + .wav
+              for fp in full_paths:
+                  fname = fp.rsplit("/", 1)[-1]
+                  if not PURE_NUMERIC_WAV_RE.fullmatch(fname):
+                      raise RuntimeError(f"SAFETY BLOCK: Refused to delete non-numeric-wav file: {fp}")
+                  if fname.lower().startswith("m") or fname.lower().endswith(".ini"):
+                      raise RuntimeError(f"SAFETY BLOCK: Refused to delete protected system file: {fp}")
+              payload = {"token": token, "action": "delete"}
+              for i, p in enumerate(full_paths):
+                  payload[f"what{i}"] = p
+              for attempt in range(4):
+                  try:
+                      r = get_sess().post(f"{API}/FileAction", data=payload, timeout=90)
+                      d = r.json()
+                      if d.get("responseStatus") == "OK":
+                          return True, d
+                      print(f"  delete non-OK (n={len(full_paths)}, attempt {attempt+1}): {d}")
+                  except Exception as e:
+                      print(f"  delete retry {attempt+1} (n={len(full_paths)}): {e}")
+                  time.sleep(2 * (attempt + 1))
+              return False, {"responseStatus": "FAILED"}
+
+          def classify_files(files):
+              numeric_wavs = []
+              ini_files = []
+              m_files = []
+              other_files = []
+              for f in (files or []):
+                  name = f.get("name", "")
+                  if not name:
+                      continue
+                  if PURE_NUMERIC_WAV_RE.fullmatch(name):
+                      numeric_wavs.append(name)
+                  elif name.lower().endswith(".ini"):
+                      ini_files.append(name)
+                  elif name.lower().startswith("m"):
+                      m_files.append(name)
+                  else:
+                      other_files.append(name)
+              return numeric_wavs, ini_files, m_files, other_files
+
+          if mode == "audit":
+              target_exts = explicit_paths if explicit_paths else list(ext_to_channel.keys())
+              total_num_wav = 0
+              total_ini = 0
+              total_m = 0
+              other_by_ext = {}
+              per_ext_counts = []
+              failed_dirs = []
+
+              def audit_one(ext):
+                  path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
+                  data = get_dir(path)
+                  if not data:
+                      return ext, None
+                  nw, ini, mf, oth = classify_files(data.get("files"))
+                  subdirs = [d.get("name", "") for d in (data.get("dirs") or []) if d.get("name")]
+                  return ext, (nw, ini, mf, oth, subdirs)
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                  for ext, res in ex.map(audit_one, target_exts):
+                      ch = ext_to_channel.get(ext, "?")
+                      if res is None:
+                          failed_dirs.append(ext)
+                          print(f"  [ERROR] {ext} ({ch}): failed to read dir")
+                          continue
+                      nw, ini, mf, oth, subdirs = res
+                      total_num_wav += len(nw)
+                      total_ini += len(ini)
+                      total_m += len(mf)
+                      per_ext_counts.append((len(nw), ext, ch, len(ini), len(mf), oth, subdirs))
+                      if oth:
+                          other_by_ext[ext] = (ch, oth)
+
+              per_ext_counts.sort(reverse=True)
+              print("\n=== AUDIT SUMMARY (69 TELEGRAM BOT EXTENSIONS) ===")
+              print(f"Extensions audited: {len(per_ext_counts)}/{len(target_exts)} (errors: {len(failed_dirs)})")
+              print(f"Total pure numeric *.wav files: {total_num_wav}")
+              print(f"Total protected *.ini files: {total_ini}")
+              print(f"Total protected M* files: {total_m}")
+              print(f"Extensions containing OTHER non-numeric-wav files: {len(other_by_ext)}")
+
+              print("\n--- Per-extension counts (top to bottom) ---")
+              for cnt, ext, ch, c_ini, c_m, oth, subdirs in per_ext_counts:
+                  extra = f" | OTHER={oth}" if oth else ""
+                  sub_s = f" | SUBDIRS={subdirs}" if subdirs else ""
+                  print(f"  {ext:12s} ({ch:26s}): wav={cnt:4d}, ini={c_ini}, M*={c_m}{extra}{sub_s}")
+
+              if other_by_ext:
+                  print("\n--- ALL NON-NUMERIC-WAV, NON-INI, NON-M* FILES FOUND IN BOT EXTENSIONS ---")
+                  for ext, (ch, oth) in sorted(other_by_ext.items()):
+                      print(f"  {ext} ({ch}): {oth}")
+
+              # Also scan the rest of ivr2: (outside SKIP_DIRS) to find any other extensions with numeric *.wav
+              if not explicit_paths:
+                  print("\n=== SCANNING OTHER EXTENSIONS OUTSIDE sync.py CHANNELS ===")
+                  known_set = set(ext_to_channel.keys())
+                  visited = set()
+                  queue = ["ivr2:"]
+                  extra_dirs_with_files = []
+                  while queue:
+                      cur = queue.pop(0)
+                      if cur in visited:
+                          continue
+                      visited.add(cur)
+                      data = get_dir(cur)
+                      if not data:
+                          continue
+                      rel = cur[len("ivr2:"):] if cur.startswith("ivr2:") else cur
+                      if rel and rel not in known_set:
+                          nw, ini, mf, oth = classify_files(data.get("files"))
+                          if nw or oth:
+                              extra_dirs_with_files.append((rel, len(nw), len(ini), len(mf), oth[:15], len(oth)))
+                      for sub in (data.get("dirs") or []):
+                          sname = sub.get("name", "")
+                          if not sname or sname in SKIP_DIRS or sname.startswith("."):
+                              continue
+                          nxt = f"ivr2:{sname}" if cur == "ivr2:" else f"{cur}/{sname}"
+                          queue.append(nxt)
+                  print(f"Visited {len(visited)} total Yemot dirs. Extra dirs outside CHANNELS with wav/other: {len(extra_dirs_with_files)}")
+                  for rel, c_nw, c_ini, c_m, oth_sample, oth_total in sorted(extra_dirs_with_files):
+                      print(f"  EXTRA {rel:16s}: numeric_wav={c_nw:4d}, ini={c_ini}, M*={c_m}, other({oth_total})={oth_sample}")
+
+          elif mode == "reset":
+              target_exts = explicit_paths if explicit_paths else list(ext_to_channel.keys())
+              print(f"Starting SAFE RESET on {len(target_exts)} extensions (workers={workers}, batch_size={batch_size})...")
+              print("RULE: Deleting ONLY pure numeric ^\\d+\\.wav$ files. All *.ini, M*, and any other files are strictly untouched.")
+
+              t0 = time.time()
+              results = []
+
+              def reset_one(ext):
+                  ch = ext_to_channel.get(ext, "?")
+                  path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
+                  data = get_dir(path)
+                  if not data:
+                      return {"ext": ext, "ch": ch, "ok": False, "err": "get_dir failed"}
+                  nw, ini, mf, oth = classify_files(data.get("files"))
+                  before_protected = sorted(ini + mf + oth)
+                  if not nw:
+                      print(f"  [SKIP] {ext:12s} ({ch}): already 0 numeric wavs (protected={len(before_protected)}, other={oth})")
+                      return {
+                          "ext": ext, "ch": ch, "ok": True,
+                          "initial_wav": 0, "deleted": 0, "remaining_wav": 0,
+                          "ini": len(ini), "m": len(mf), "other": oth,
+                      }
+
+                  full_targets = [f"{path}/{name}" for name in sorted(nw)]
+                  deleted_ok = 0
+                  failed_files = []
+
+                  for i in range(0, len(full_targets), batch_size):
+                      batch = full_targets[i:i + batch_size]
+                      ok, _ = file_action_delete(batch)
+                      if ok:
+                          deleted_ok += len(batch)
+                      else:
+                          # Retry in smaller sub-batches of 5
+                          for j in range(0, len(batch), 5):
+                              sub = batch[j:j + 5]
+                              ok2, _ = file_action_delete(sub)
+                              if ok2:
+                                  deleted_ok += len(sub)
+                              else:
+                                  failed_files.extend(sub)
+
+                  # Verify directory after deletion
+                  after = get_dir(path)
+                  if not after:
+                      return {"ext": ext, "ch": ch, "ok": False, "err": "verify get_dir failed", "initial_wav": len(nw), "deleted": deleted_ok}
+                  after_nw, after_ini, after_mf, after_oth = classify_files(after.get("files"))
+                  # One final retry pass if any numeric wavs remain
+                  if after_nw:
+                      rem_targets = [f"{path}/{name}" for name in sorted(after_nw)]
+                      for j in range(0, len(rem_targets), 10):
+                          file_action_delete(rem_targets[j:j + 10])
+                      after = get_dir(path)
+                      after_nw, after_ini, after_mf, after_oth = classify_files((after or {}).get("files"))
+
+                  after_protected = sorted(after_ini + after_mf + after_oth)
+                  protected_intact = (before_protected == after_protected)
+                  ok_final = (len(after_nw) == 0 and protected_intact)
+                  print(
+                      f"  [{'OK' if ok_final else 'WARN'}] {ext:12s} ({ch:24s}): "
+                      f"before={len(nw):4d} -> remaining={len(after_nw):3d} | "
+                      f"ini={len(after_ini)}, M*={len(after_mf)}, other={after_oth} | intact={protected_intact}"
+                  )
+                  return {
+                      "ext": ext, "ch": ch, "ok": ok_final,
+                      "initial_wav": len(nw), "deleted": len(nw) - len(after_nw),
+                      "remaining_wav": len(after_nw),
+                      "ini": len(after_ini), "m": len(after_mf), "other": after_oth,
+                      "protected_intact": protected_intact,
+                  }
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                  for res in ex.map(reset_one, target_exts):
+                      results.append(res)
+
+              elapsed = time.time() - t0
+              ok_exts = [r for r in results if r.get("ok")]
+              bad_exts = [r for r in results if not r.get("ok")]
+              total_deleted = sum(r.get("deleted", 0) for r in results)
+              total_remaining = sum(r.get("remaining_wav", 0) for r in results)
+              all_others = {r["ext"]: (r["ch"], r["other"]) for r in results if r.get("other")}
+
+              print(f"\n=== RESET COMPLETE in {elapsed:.1f}s ===")
+              print(f"Verified clean extensions: {len(ok_exts)}/{len(results)} | Incomplete/warn: {len(bad_exts)}")
+              print(f"Total numeric *.wav deleted: {total_deleted} | Remaining numeric *.wav: {total_remaining}")
+              if bad_exts:
+                  print("INCOMPLETE EXTENSIONS:", [r["ext"] for r in bad_exts])
+              if all_others:
+                  print("UNTOUCHED OTHER FILES (not numeric .wav, not .ini, not M*):")
+                  for ext, (ch, oth) in sorted(all_others.items()):
+                      print(f"  {ext} ({ch}): {oth}")
+
+              if reset_state_flag and os.path.exists("channels_state.json"):
+                  with open("channels_state.json", "r", encoding="utf-8") as f:
+                      state = json.load(f)
+                  clean_channels = {r["ch"] for r in ok_exts if r["ch"] != "?"}
+                  reset_count = 0
+                  for ch_name in clean_channels:
+                      if ch_name in state:
+                          state[ch_name]["next_file_num"] = 0
+                          state[ch_name]["last_post_id"] = 0
+                          state[ch_name]["seen_post_ids"] = []
+                          state[ch_name]["recent_fingerprints"] = []
+                          state[ch_name]["tts_failures"] = {}
+                          reset_count += 1
+                  with open("channels_state.json", "w", encoding="utf-8") as f:
+                      json.dump(state, f, ensure_ascii=False, indent=2)
+                  print(f"Reset channels_state.json for {reset_count} verified clean channels (preserved learned_endings).")
+          EOF
+
+      - name: Commit reset state if changed
+        if: ${{ inputs.mode == 'reset' && inputs.reset_state }}
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add channels_state.json
+          if ! git diff --staged --quiet; then
+            git commit -m "Reset channels_state.json after Yemot WAV reset"
+            git pull --rebase
+            git push
+          fi
