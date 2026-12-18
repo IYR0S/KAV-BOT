@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Nightly Yemot rollover maintenance script for IYR0S/KAV-BOT.
+
+Runs at 05:00 Israel time (Asia/Jerusalem) via GitHub Actions schedule or on-demand.
+For every Telegram bot extension in sync.py that has reached >= THRESHOLD (default 400):
+  1. Keeps the newest KEEP_RECENT (default 100) numeric *.wav recordings.
+  2. Deletes ONLY older pure-numeric *.wav files in safe batches (default 30).
+  3. Renumbers the kept newest files chronologically starting from 000.wav .. {N-1:03d}.wav.
+  4. Sets next_file_num in channels_state.json to verified (new_max + 1), WITHOUT touching
+     last_post_id, seen_post_ids, recent_fingerprints, or learned_endings.
+
+STRICT SAFETY RULES:
+  - ONLY pure numeric ^\\d+\\.wav$ files may ever be deleted or moved.
+  - NEVER touches *.ini, M* (e.g. M1000.wav), LogRouting.ymgr, or any other system file.
+  - NEVER deletes a kept recent file if FileAction(move) fails.
+"""
+import ast
+import concurrent.futures
+from datetime import datetime, timezone
+import json
+import os
+import re
+import threading
+import time
+from zoneinfo import ZoneInfo
+import requests
+
+API = "https://www.call2all.co.il/ym/api"
+ISRAEL_TZ = ZoneInfo("Asia/Jerusalem")
+PURE_NUMERIC_WAV_RE = re.compile(r"^(\d+)\.wav$", re.IGNORECASE)
+
+
+def should_run_at_israel_hour(event_name, now_utc=None, target_hour=5):
+    """Ensure scheduled dual-cron ('0 2,3 * * *') executes only at 05:00 Asia/Jerusalem."""
+    current_utc = now_utc or datetime.now(timezone.utc)
+    if current_utc.tzinfo is None:
+        current_utc = current_utc.replace(tzinfo=timezone.utc)
+    now_il = current_utc.astimezone(ISRAEL_TZ)
+    if event_name == "schedule" and now_il.hour != target_hour:
+        return False, now_il
+    return True, now_il
+
+
+def load_channels_from_sync(sync_path="sync.py"):
+    with open(sync_path, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=sync_path)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "CHANNELS":
+                    return ast.literal_eval(node.value)
+    return {}
+
+
+def classify_files(files):
+    numeric_wavs, ini_files, m_files, other_files = [], [], [], []
+    for f in (files or []):
+        name = f.get("name", "")
+        if not name:
+            continue
+        m = PURE_NUMERIC_WAV_RE.fullmatch(name)
+        if m:
+            numeric_wavs.append((int(m.group(1)), name))
+        elif name.lower().endswith(".ini"):
+            ini_files.append(name)
+        elif name.lower().startswith("m"):
+            m_files.append(name)
+        else:
+            other_files.append(name)
+    numeric_wavs.sort(key=lambda x: (x[0], x[1]))
+    return numeric_wavs, ini_files, m_files, other_files
+
+
+def _assert_safe_numeric_wav_path(fp):
+    fname = fp.rsplit("/", 1)[-1]
+    if not PURE_NUMERIC_WAV_RE.fullmatch(fname):
+        raise RuntimeError(f"SAFETY BLOCK: Refused non-numeric-wav path: {fp}")
+    if fname.lower().startswith("m") or fname.lower().endswith(".ini"):
+        raise RuntimeError(f"SAFETY BLOCK: Refused protected system path: {fp}")
+
+
+class YemotClient:
+    def __init__(self, username, password, use_login=True):
+        self.username = username
+        self.password = password
+        self.use_login = use_login
+        self.fallback_token = f"{username}:{password}"
+        self.token = self.fallback_token
+        self.token_lock = threading.Lock()
+        self.tls = threading.local()
+        if self.use_login:
+            self.login()
+
+    def sess(self):
+        if not hasattr(self.tls, "sess"):
+            self.tls.sess = requests.Session()
+        return self.tls.sess
+
+    def login(self):
+        with self.token_lock:
+            try:
+                r = requests.get(
+                    f"{API}/Login",
+                    params={"username": self.username, "password": self.password},
+                    timeout=30,
+                )
+                d = r.json()
+                if d.get("responseStatus") == "OK" and d.get("token"):
+                    self.token = d["token"]
+                    print("Authenticated with Yemot session token via Login.")
+                    return self.token
+                print(f"Login returned {d.get('responseStatus')}; using direct token.")
+            except Exception as e:
+                print(f"Login error ({e}); using direct token.")
+            self.token = self.fallback_token
+            return self.token
+
+    def get_dir(self, path):
+        for attempt in range(4):
+            try:
+                r = self.sess().get(
+                    f"{API}/GetIVR2Dir",
+                    params={"token": self.token, "path": path},
+                    timeout=45,
+                )
+                d = r.json()
+                if d.get("responseStatus") == "OK":
+                    return d
+                msg = str(d.get("message", ""))
+                if self.use_login and ("token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN"):
+                    self.login()
+                print(f"  get_dir non-OK on {path} (attempt {attempt + 1}): {d.get('responseStatus')} {msg}")
+            except Exception as e:
+                print(f"  get_dir retry {attempt + 1} on {path}: {e}")
+            time.sleep(2 * (attempt + 1))
+        return None
+
+    def delete_numeric_wavs(self, full_paths):
+        for fp in full_paths:
+            _assert_safe_numeric_wav_path(fp)
+
+        payload = {"token": self.token, "action": "delete"}
+        for i, p in enumerate(full_paths):
+            payload[f"what{i}"] = p
+
+        for attempt in range(3):
+            t_req = time.time()
+            try:
+                r = self.sess().post(f"{API}/FileAction", data=payload, timeout=120)
+                dt = time.time() - t_req
+                d = r.json()
+                if d.get("responseStatus") == "OK":
+                    return True, d, dt
+                msg = str(d.get("message", ""))
+                if self.use_login and ("token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN"):
+                    self.login()
+                    payload["token"] = self.token
+                    continue
+                if isinstance(d.get("reports"), list):
+                    print(f"  delete partial (n={len(full_paths)}, {dt:.1f}s): status={d.get('responseStatus')}")
+                    return False, d, dt
+                print(f"  delete non-OK (n={len(full_paths)}, {dt:.1f}s, attempt {attempt + 1}): {d}")
+                if dt >= 55 or d.get("exceptionClass") == "IllegalStateException":
+                    time.sleep(8)
+                    return False, d, dt
+            except Exception as e:
+                dt = time.time() - t_req
+                print(f"  delete retry {attempt + 1} (n={len(full_paths)}, {dt:.1f}s): {e}")
+            time.sleep(3 * (attempt + 1))
+        return False, {"responseStatus": "FAILED"}, 0.0
+
+    def move_numeric_wav(self, src_path, dst_path):
+        _assert_safe_numeric_wav_path(src_path)
+        _assert_safe_numeric_wav_path(dst_path)
+
+        payload = {
+            "token": self.token,
+            "action": "move",
+            "what0": src_path,
+            "target": dst_path,
+        }
+        for attempt in range(4):
+            try:
+                r = self.sess().post(f"{API}/FileAction", data=payload, timeout=60)
+                d = r.json()
+                if d.get("responseStatus") == "OK":
+                    return True, d
+                msg = str(d.get("message", ""))
+                if self.use_login and ("token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN"):
+                    self.login()
+                    payload["token"] = self.token
+                    continue
+                print(f"  move non-OK {src_path} -> {dst_path} (attempt {attempt + 1}): {d}")
+            except Exception as e:
+                print(f"  move retry {attempt + 1} {src_path} -> {dst_path}: {e}")
+            time.sleep(2 * (attempt + 1))
+        return False, {"responseStatus": "FAILED"}
+
+
+def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batch_size):
+    path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
+    data = client.get_dir(path)
+    if not data:
+        return {"ext": ext, "ch": ch_name, "ok": False, "err": "get_dir failed", "next_file_num": None}
+
+    nw, ini, mf, oth = classify_files(data.get("files"))
+    before_protected = sorted(ini + mf + oth)
+    qualifies = (len(nw) >= threshold) or (bool(nw) and nw[-1][0] >= threshold)
+    if not qualifies:
+        return {
+            "ext": ext, "ch": ch_name, "ok": True, "skipped": True,
+            "count": len(nw), "max_num": nw[-1][0] if nw else -1,
+            "next_file_num": None,
+        }
+
+    t_ext = time.time()
+    to_keep = nw[-keep_recent:]
+    keep_names = {name for _, name in to_keep}
+    to_delete = [f"{path}/{name}" for _, name in nw if name not in keep_names]
+
+    # Step 1: Delete older files outside keep_names in safe batches
+    for i in range(0, len(to_delete), batch_size):
+        client.delete_numeric_wavs(to_delete[i:i + batch_size])
+
+    # Step 2: Re-fetch directory and run up to 3 cleanup passes for any un-deleted old files
+    after_del = client.get_dir(path)
+    if not after_del:
+        return {"ext": ext, "ch": ch_name, "ok": False, "err": "post-delete get_dir failed", "next_file_num": None}
+
+    cur_nw, cur_ini, cur_mf, cur_oth = classify_files(after_del.get("files"))
+    for retry_pass in range(3):
+        stragglers_old = [f"{path}/{name}" for _, name in cur_nw if name not in keep_names]
+        if not stragglers_old:
+            break
+        print(f"    Old-file cleanup pass {retry_pass + 1} on {ext}: {len(stragglers_old)} remaining...")
+        sub_bs = min(15, batch_size)
+        for j in range(0, len(stragglers_old), sub_bs):
+            client.delete_numeric_wavs(stragglers_old[j:j + sub_bs])
+        after_del = client.get_dir(path)
+        if not after_del:
+            return {"ext": ext, "ch": ch_name, "ok": False, "err": "cleanup get_dir failed", "next_file_num": None}
+        cur_nw, cur_ini, cur_mf, cur_oth = classify_files(after_del.get("files"))
+
+    # Safety collision & chronological-order check before renaming:
+    # Ensure NO old non-kept files remain (whether blocking 0..len-1 or sitting above len-1).
+    kept_remaining = [(num, name) for num, name in cur_nw if name in keep_names]
+    non_kept_nums = sorted(num for num, name in cur_nw if name not in keep_names)
+    blocked_slots = sorted(set(range(len(kept_remaining))) & set(non_kept_nums))
+
+    move_failed = False
+    if non_kept_nums:
+        print(
+            f"  [WARN] {ext} ({ch_name}): {len(non_kept_nums)} old files failed to delete "
+            f"(blocked_slots={blocked_slots[:10]}, sample={non_kept_nums[:10]}); "
+            "skipping rename to avoid overwriting or inverting chronological order."
+        )
+        move_failed = True
+    else:
+        # Step 3: Renumber kept files chronologically ascending 000.wav .. {k-1:03d}.wav
+        for new_slot, (_, old_name) in enumerate(kept_remaining):
+            src = f"{path}/{old_name}"
+            dst_name = f"{new_slot:03d}.wav"
+            dst = f"{path}/{dst_name}"
+            if old_name != dst_name:
+                ok_mv, _ = client.move_numeric_wav(src, dst)
+                if not ok_mv:
+                    # NEVER delete src when move fails!
+                    move_failed = True
+
+    # Step 4: Final directory verification
+    after_mv = client.get_dir(path)
+    if not after_mv:
+        return {"ext": ext, "ch": ch_name, "ok": False, "err": "post-move get_dir failed", "next_file_num": None}
+
+    after_nw, after_ini, after_mf, after_oth = classify_files(after_mv.get("files"))
+    after_protected = sorted(after_ini + after_mf + after_oth)
+    protected_intact = set(before_protected).issubset(set(after_protected))
+    new_max = after_nw[-1][0] if after_nw else -1
+    new_next_num = new_max + 1
+
+    ok_final = protected_intact and (not non_kept_nums) and (not move_failed) and (len(after_nw) == len(to_keep))
+    ext_sec = time.time() - t_ext
+    print(
+        f"  [{'OK  ' if ok_final else 'WARN'}] {ext:12s} ({ch_name:24s}): "
+        f"before={len(nw):4d} (max={nw[-1][0]:3d}) -> deleted={len(to_delete) - len(non_kept_nums):4d}, "
+        f"kept={len(after_nw):3d}, new_max={new_max:3d}, next={new_next_num:3d} ({ext_sec:.1f}s) | intact={protected_intact}"
+    )
+    return {
+        "ext": ext,
+        "ch": ch_name,
+        "ok": ok_final,
+        "skipped": False,
+        "deleted": len(to_delete) - len(non_kept_nums),
+        "kept": len(after_nw),
+        "new_max": new_max,
+        "next_file_num": new_next_num,
+        "protected_intact": protected_intact,
+    }
+
+
+def update_state_dict(state, rollover_results):
+    """Update ONLY next_file_num in state; never reset last_post_id or learned_endings."""
+    updated = 0
+    for res in rollover_results:
+        if res.get("skipped"):
+            continue
+        ch_name = res.get("ch")
+        next_num = res.get("next_file_num")
+        if ch_name and next_num is not None and ch_name in state:
+            if state[ch_name].get("next_file_num") != next_num:
+                state[ch_name]["next_file_num"] = next_num
+                updated += 1
+    return updated
+
+
+def main():
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+    should_run, now_il = should_run_at_israel_hour(event_name, target_hour=5)
+    if not should_run:
+        print(f"Israel time is {now_il.strftime('%Y-%m-%d %H:%M %Z')} (not 05:xx). Skipping scheduled run.")
+        return
+
+    threshold = max(1, int(os.environ.get("THRESHOLD") or "400"))
+    keep_recent = max(1, int(os.environ.get("KEEP_RECENT") or "100"))
+    batch_size = max(1, min(50, int(os.environ.get("BATCH_SIZE") or "30")))
+    dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+    explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
+
+    channels_map = load_channels_from_sync()
+    ext_to_channel = {ext.strip("/"): ch for ch, ext in channels_map.items()}
+    target_exts = explicit_paths if explicit_paths else list(ext_to_channel.keys())
+
+    print(
+        f"Nightly Yemot Maintenance | IL time: {now_il.strftime('%Y-%m-%d %H:%M %Z')} | "
+        f"threshold={threshold} | keep_recent={keep_recent} | batch_size={batch_size} | dry_run={dry_run} | dirs={len(target_exts)}"
+    )
+
+    client = YemotClient(
+        os.environ["YEMOT_NAME"].strip(),
+        os.environ["YEMOT_PASS"].strip(),
+        use_login=(not dry_run),
+    )
+
+    # Read-only parallel scan to find extensions >= threshold
+    scan_rows = []
+    qualifying = []
+    scan_errors = []
+
+    def scan_one(ext):
+        path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
+        data = client.get_dir(path)
+        if not data:
+            return ext, None
+        return ext, classify_files(data.get("files"))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        for ext, res in ex.map(scan_one, target_exts):
+            ch_name = ext_to_channel.get(ext, "?")
+            if res is None:
+                scan_errors.append(ext)
+                print(f"  [SCAN_ERR] {ext} ({ch_name})")
+                continue
+            nw, ini, mf, oth = res
+            cnt = len(nw)
+            max_n = nw[-1][0] if nw else -1
+            qualifies = (cnt >= threshold) or (max_n >= threshold)
+            scan_rows.append((max_n, cnt, ext, ch_name, qualifies))
+            if qualifies:
+                qualifying.append((ext, ch_name, cnt, max_n))
+
+    scan_rows.sort(reverse=True)
+    qualifying.sort(key=lambda r: (-r[2], -r[3], r[0]))
+    print(f"\n=== SCAN COMPLETE: {len(scan_rows)}/{len(target_exts)} dirs (errors={len(scan_errors)}) | qualifying (>={threshold})={len(qualifying)} ===")
+    for ext, ch_name, cnt, max_n in qualifying:
+        to_del_cnt = max(0, cnt - keep_recent)
+        to_keep_cnt = min(cnt, keep_recent)
+        print(f"  [QUALIFIES] {ext:12s} ({ch_name:24s}): count={cnt:4d}, max={max_n:3d} -> would delete {to_del_cnt:4d}, keep/renumber {to_keep_cnt:3d} (000..{max(0, to_keep_cnt-1):03d})")
+
+    if not qualifying:
+        print("No extensions reached the threshold. Nothing to do.")
+        return
+
+    if dry_run:
+        print("\n=== DRY RUN COMPLETE: No files modified and no state changed. ===")
+        return
+
+    print(f"\nStarting sequential rollover on {len(qualifying)} qualifying extensions...")
+    results = []
+    for ext, ch_name, _, _ in qualifying:
+        res = rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batch_size)
+        results.append(res)
+
+    ok_count = sum(1 for r in results if r.get("ok"))
+    warn_count = sum(1 for r in results if not r.get("ok"))
+    print(f"\n=== NIGHTLY MAINTENANCE COMPLETE: ok={ok_count}/{len(results)}, warn={warn_count} ===")
+
+    if os.path.exists("channels_state.json"):
+        with open("channels_state.json", "r", encoding="utf-8") as f:
+            state = json.load(f)
+        updated = update_state_dict(state, results)
+        if updated > 0:
+            with open("channels_state.json", "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+            print(f"Updated next_file_num in channels_state.json for {updated} channels (last_post_id preserved).")
+        else:
+            print("No channels_state.json changes needed.")
+
+
+if __name__ == "__main__":
+    main()

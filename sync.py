@@ -22,8 +22,8 @@ SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 ACRONYMS_DB_FILE = "acronyms_db.json"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
-ROLLOVER_THRESHOLD = 990
-KEEP_RECENT_FILES = 50
+ROLLOVER_THRESHOLD = 950
+KEEP_RECENT_FILES = 100
 MAX_TTS_CHARS = 2500
 MAX_TTS_RETRIES = 3
 
@@ -914,8 +914,16 @@ def yemot_file_action(action, file_paths, target=None):
         payload[f"what{idx}"] = p
     if target is not None:
         payload["target"] = target
-    resp = SESSION.post("https://www.call2all.co.il/ym/api/FileAction", data=payload, timeout=30)
-    return resp.json()
+    last_exc = None
+    for attempt in range(3):
+        try:
+            resp = SESSION.post("https://www.call2all.co.il/ym/api/FileAction", data=payload, timeout=90)
+            return resp.json()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    raise last_exc
 
 
 def rollover_extension_safely(extension, ch_state):
@@ -939,21 +947,22 @@ def rollover_extension_safely(extension, ch_state):
     keep_names = {name for _, name in to_keep}
     to_delete = [f"ivr2:{extension}/{name}" for _, name in numbered if name not in keep_names]
 
-    for i in range(0, len(to_delete), 50):
-        batch = to_delete[i:i + 50]
+    for i in range(0, len(to_delete), 30):
+        batch = to_delete[i:i + 30]
         try:
             yemot_file_action("delete", batch)
         except Exception as e:
             print(f"  Batch delete warning on {extension}: {e}")
 
     new_slot = 0
+    all_moved = True
     for old_num, old_name in to_keep:
         ext_suffix = old_name.split(".")[-1]
         src = f"ivr2:{extension}/{old_name}"
         dst = f"ivr2:{extension}/{new_slot:03d}.{ext_suffix}"
         if src != dst:
             moved = False
-            for _ in range(2):
+            for _ in range(3):
                 try:
                     res = yemot_file_action("move", [src], target=dst)
                     if res.get("responseStatus") == "OK":
@@ -962,24 +971,28 @@ def rollover_extension_safely(extension, ch_state):
                 except Exception:
                     pass
             if not moved:
-                try:
-                    yemot_file_action("delete", [src])
-                except Exception:
-                    pass
+                all_moved = False
+                print(f"  WARNING: Move failed for {src} -> {dst}; keeping original file intact.")
         new_slot += 1
 
     verify_files = get_yemot_dir_files(extension)
-    if verify_files is not None:
+    if verify_files is not None and all_moved:
         stragglers = [f"ivr2:{extension}/{name}" for num, name in verify_files if num >= new_slot]
         if stragglers:
-            for i in range(0, len(stragglers), 50):
+            for i in range(0, len(stragglers), 30):
                 try:
-                    yemot_file_action("delete", stragglers[i:i + 50])
-                except Exception:
-                    pass
+                    yemot_file_action("delete", stragglers[i:i + 30])
+                except Exception as e:
+                    print(f"  Straggler delete warning on {extension}: {e}")
+            refreshed = get_yemot_dir_files(extension)
+            if refreshed is not None:
+                verify_files = refreshed
 
-    ch_state["next_file_num"] = new_slot
-    print(f"  Rollover complete for {extension}. Next file slot: {new_slot:03d}")
+    if verify_files is not None:
+        ch_state["next_file_num"] = (verify_files[-1][0] + 1) if verify_files else 0
+    else:
+        ch_state["next_file_num"] = (numbered[-1][0] + 1) if not all_moved else new_slot
+    print(f"  Rollover complete for {extension}. Next file slot: {ch_state['next_file_num']:03d}")
     return True
 
 

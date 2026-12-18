@@ -1,0 +1,76 @@
+name: Nightly Yemot Maintenance (05:00 Israel)
+
+on:
+  schedule:
+    # Run at 02:00 UTC and 03:00 UTC; script verifies Asia/Jerusalem hour == 5 (handles IST/IDT DST cleanly)
+    - cron: '0 2,3 * * *'
+  workflow_dispatch:
+    inputs:
+      threshold:
+        description: 'Minimum file count or max number to roll over (default 400)'
+        required: false
+        default: '400'
+        type: string
+      keep_recent:
+        description: 'Newest files to keep and renumber chronologically 000..N-1 (default 100)'
+        required: false
+        default: '100'
+        type: string
+      batch_size:
+        description: 'Files per FileAction delete batch (default 30)'
+        required: false
+        default: '30'
+        type: string
+      paths:
+        description: 'Optional comma-separated extension paths (empty = all 69 CHANNELS)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Read-only preview without deleting/moving files or changing state'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'yemot-nightly-dryrun' || 'sync-telegram-yemot' }}
+  cancel-in-progress: false
+
+jobs:
+  nightly-rollover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - name: Install dependencies
+        run: pip install requests tzdata
+
+      - name: Run Nightly Yemot Maintenance
+        env:
+          YEMOT_NAME: ${{ secrets.NAME }}
+          YEMOT_PASS: ${{ secrets.PASS }}
+          THRESHOLD: ${{ inputs.threshold || '400' }}
+          KEEP_RECENT: ${{ inputs.keep_recent || '100' }}
+          BATCH_SIZE: ${{ inputs.batch_size || '30' }}
+          PATHS: ${{ inputs.paths || '' }}
+          DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
+        run: python3 -u .github/scripts/yemot_nightly_rollover.py
+
+      - name: Commit updated state if changed
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add channels_state.json
+          if ! git diff --staged --quiet; then
+            git commit -m "Update channels_state.json after nightly Yemot maintenance"
+            git pull --rebase
+            git push
+          fi
