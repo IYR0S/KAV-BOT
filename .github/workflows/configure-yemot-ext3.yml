@@ -1,16 +1,26 @@
-name: Inspect and Configure Yemot Ext 3/1/0 and 3/2/0
+name: Inspect and Configure Yemot Extensions
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'inspect (read-only) or apply (configure missing/non-compliant settings safely)'
+        description: 'inspect (read-only) or apply (create/open and configure settings safely)'
         required: true
         default: 'inspect'
         type: choice
         options:
           - inspect
           - apply
+      menu_exts:
+        description: 'Comma-separated menu extension paths (required type=menu)'
+        required: false
+        default: '3,3/1,3/2'
+        type: string
+      playfile_exts:
+        description: 'Comma-separated playfile extension paths (required type=playfile, say_details_message=no)'
+        required: false
+        default: '3/1/0,3/2/0'
+        type: string
 
 permissions:
   contents: read
@@ -27,11 +37,13 @@ jobs:
       - name: Install requests
         run: pip install requests
 
-      - name: Inspect or Configure Yemot Extensions 3, 3/1, 3/2, 3/1/0, 3/2/0
+      - name: Inspect or Configure Yemot Extensions
         env:
           YEMOT_NAME: ${{ secrets.NAME }}
           YEMOT_PASS: ${{ secrets.PASS }}
           MODE: ${{ inputs.mode }}
+          MENU_EXTS: ${{ inputs.menu_exts }}
+          PLAYFILE_EXTS: ${{ inputs.playfile_exts }}
         run: |
           python3 -u - <<'EOF'
           import json
@@ -43,16 +55,16 @@ jobs:
           API = "https://www.call2all.co.il/ym/api"
           token = f"{os.environ['YEMOT_NAME'].strip()}:{os.environ['YEMOT_PASS'].strip()}"
           mode = os.environ.get("MODE", "inspect").strip()
+          menu_exts = [p.strip().strip("/") for p in os.environ.get("MENU_EXTS", "3,3/1,3/2").split(",") if p.strip()]
+          playfile_exts = [p.strip().strip("/") for p in os.environ.get("PLAYFILE_EXTS", "3/1/0,3/2/0").split(",") if p.strip()]
           sess = requests.Session()
 
-          TARGETS = [
-              ("", {"type": "menu"}, "root (only if missing type=menu)"),
-              ("3", {"type": "menu"}, "menu"),
-              ("3/1", {"type": "menu"}, "menu"),
-              ("3/2", {"type": "menu"}, "menu"),
-              ("3/1/0", {"type": "playfile", "say_details_message": "no"}, "playfile"),
-              ("3/2/0", {"type": "playfile", "say_details_message": "no"}, "playfile"),
-          ]
+          TARGETS = [("", {"type": "menu"}, "root (only if missing type=menu)")]
+          for p in menu_exts:
+              TARGETS.append((p, {"type": "menu"}, "menu"))
+          for p in playfile_exts:
+              TARGETS.append((p, {"type": "playfile", "say_details_message": "no"}, "playfile"))
+
           REFERENCES = ["3/1/1", "3/2/1", "2/1/0"]
           PROTECTED_TYPES = {"routing", "routing_ip", "api", "voicemail_email"}
 
@@ -89,7 +101,7 @@ jobs:
               if status == "OK":
                   return True, str(res.get("contents", "")), res
               msg = str(res.get("message", "")).lower()
-              if status == "ERROR" and ("not exist" in msg or "doesn't exist" in msg or "file" in msg):
+              if status == "ERROR" and any(k in msg for k in ("not exist", "doesn't exist", "file", "folder", "not found")):
                   return False, "", res
               raise RuntimeError(f"Unexpected GetTextFile response for {what}: {json.dumps(res, ensure_ascii=False)}")
 
@@ -151,12 +163,15 @@ jobs:
                   changed = True
               return new_text, changed
 
-          print(f"=== MODE: {mode} ===")
+          print(f"=== MODE: {mode} | menu_exts={menu_exts} | playfile_exts={playfile_exts} ===")
           print("\n--- Checking Target Extensions ---")
           target_states = []
           for ext, req, role in TARGETS:
               dir_ok, dir_info = get_dir_info(ext)
-              ini_exists, ini_txt, raw_ini = get_ext_ini(ext)
+              if not dir_ok:
+                  ini_exists, ini_txt, raw_ini = False, "", {"skipped": "dir_not_open"}
+              else:
+                  ini_exists, ini_txt, raw_ini = get_ext_ini(ext)
               kv = parse_kv(ini_txt)
               missing_or_diff = {k: v for k, v in req.items() if kv.get(k.lower(), "") != v}
               compliant = dir_ok and ini_exists and not missing_or_diff
@@ -177,7 +192,7 @@ jobs:
               print("\n--- Read-Only Reference Extensions ---")
               for ref_ext in REFERENCES:
                   d_ok, d_info = get_dir_info(ref_ext)
-                  i_exists, i_txt, i_raw = get_ext_ini(ref_ext)
+                  i_exists, i_txt, i_raw = get_ext_ini(ref_ext) if d_ok else (False, "", {"skipped": "dir_not_open"})
                   print(f"\n[{dir_path(ref_ext)}] dir_open={d_ok} | ext_ini_exists={i_exists} | dir_info={json.dumps(d_info, ensure_ascii=False)}")
                   if i_exists:
                       for ln in i_txt.splitlines():
@@ -203,18 +218,33 @@ jobs:
                   print(f"[OK  ] {label}: already open and compliant")
                   continue
 
-              new_text, changed = merge_ini(ini_txt, req, label)
-              if changed or not ini_exists:
-                  what = ini_path(ext)
-                  print(f"[WRITE] Uploading {what} ...")
-                  up = yemot_post("UploadTextFile", {"token": token, "what": what, "contents": new_text})
-                  print(f"  UploadTextFile response: {json.dumps(up, ensure_ascii=False)}")
-                  if up.get("responseStatus") != "OK":
-                      sys.exit(f"Failed UploadTextFile on {what}: {up}")
+              if not dir_ok:
+                  print(f"[CREATE] Creating {label} via UpdateExtension ...")
+                  cr = yemot_post("UpdateExtension", {"token": token, "path": label, **req})
+                  print(f"  UpdateExtension response: {json.dumps(cr, ensure_ascii=False)}")
+                  if cr.get("responseStatus") != "OK":
+                      sys.exit(f"Failed UpdateExtension on {label}: {cr}")
+                  dir_ok, _ = get_dir_info(ext)
+                  if dir_ok:
+                      ini_exists, ini_txt, _ = get_ext_ini(ext)
+                  kv_after = parse_kv(ini_txt)
+                  needs_upload = (not ini_exists) or any(kv_after.get(k.lower(), "") != v for k, v in req.items())
+              else:
+                  needs_upload = True
+
+              if needs_upload:
+                  new_text, changed = merge_ini(ini_txt, req, label)
+                  if changed or not ini_exists:
+                      what = ini_path(ext)
+                      print(f"[WRITE] Uploading {what} ...")
+                      up = yemot_post("UploadTextFile", {"token": token, "what": what, "contents": new_text})
+                      print(f"  UploadTextFile response: {json.dumps(up, ensure_ascii=False)}")
+                      if up.get("responseStatus") != "OK":
+                          sys.exit(f"Failed UploadTextFile on {what}: {up}")
 
               # Post-write verification
               v_dir_ok, v_dir_info = get_dir_info(ext)
-              v_ini_ok, v_ini_txt, _ = get_ext_ini(ext)
+              v_ini_ok, v_ini_txt, _ = get_ext_ini(ext) if v_dir_ok else (False, "", {})
               v_kv = parse_kv(v_ini_txt)
               v_missing = {k: v for k, v in req.items() if v_kv.get(k.lower(), "") != v}
               print(f"[VERIFY] {label}: dir_open={v_dir_ok} | ini_exists={v_ini_ok} | missing_after={v_missing}")
