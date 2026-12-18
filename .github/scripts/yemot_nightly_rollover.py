@@ -41,15 +41,45 @@ def should_run_at_israel_hour(event_name, now_utc=None, target_hour=5):
     return True, now_il
 
 
-def load_channels_from_sync(sync_path="sync.py"):
+def load_extension_targets(sync_path="sync.py"):
+    """Load (ext_to_channel, ext_to_state_key) matching sync.py CHANNEL_ENTRIES/CHANNELS."""
     with open(sync_path, "r", encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=sync_path)
+
+    entries = None
+    channels_dict = None
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "CHANNELS":
-                    return ast.literal_eval(node.value)
-    return {}
+                if isinstance(target, ast.Name):
+                    if target.id == "CHANNEL_ENTRIES":
+                        entries = ast.literal_eval(node.value)
+                    elif target.id == "CHANNELS":
+                        channels_dict = ast.literal_eval(node.value)
+
+    if entries is None and channels_dict is not None:
+        entries = list(channels_dict.items())
+    elif entries is None:
+        raise RuntimeError(f"Could not find CHANNEL_ENTRIES or CHANNELS in {sync_path}")
+
+    ext_to_channel = {}
+    ext_to_state_key = {}
+    seen_channel_names = set()
+    for ch_name, raw_ext in entries:
+        ext = str(raw_ext).strip("/")
+        if ch_name in seen_channel_names:
+            state_key = f"{ch_name}__{ext.replace('/', '_')}"
+        else:
+            state_key = ch_name
+            seen_channel_names.add(ch_name)
+        ext_to_channel[ext] = ch_name
+        ext_to_state_key[ext] = state_key
+    return ext_to_channel, ext_to_state_key
+
+
+def load_channels_from_sync(sync_path="sync.py"):
+    _, ext_to_state_key = load_extension_targets(sync_path)
+    return {state_key: ext for ext, state_key in ext_to_state_key.items()}
 
 
 def classify_files(files):
@@ -197,18 +227,19 @@ class YemotClient:
         return False, {"responseStatus": "FAILED"}
 
 
-def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batch_size):
+def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batch_size, state_key=None):
+    effective_key = state_key or ch_name
     path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
     data = client.get_dir(path)
     if not data:
-        return {"ext": ext, "ch": ch_name, "ok": False, "err": "get_dir failed", "next_file_num": None}
+        return {"ext": ext, "ch": ch_name, "state_key": effective_key, "ok": False, "err": "get_dir failed", "next_file_num": None}
 
     nw, ini, mf, oth = classify_files(data.get("files"))
     before_protected = sorted(ini + mf + oth)
     qualifies = (len(nw) >= threshold) or (bool(nw) and nw[-1][0] >= threshold)
     if not qualifies:
         return {
-            "ext": ext, "ch": ch_name, "ok": True, "skipped": True,
+            "ext": ext, "ch": ch_name, "state_key": effective_key, "ok": True, "skipped": True,
             "count": len(nw), "max_num": nw[-1][0] if nw else -1,
             "next_file_num": None,
         }
@@ -288,6 +319,7 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
     return {
         "ext": ext,
         "ch": ch_name,
+        "state_key": effective_key,
         "ok": ok_final,
         "skipped": False,
         "deleted": len(to_delete) - len(non_kept_nums),
@@ -304,11 +336,11 @@ def update_state_dict(state, rollover_results):
     for res in rollover_results:
         if res.get("skipped"):
             continue
-        ch_name = res.get("ch")
+        state_key = res.get("state_key") or res.get("ch")
         next_num = res.get("next_file_num")
-        if ch_name and next_num is not None and ch_name in state:
-            if state[ch_name].get("next_file_num") != next_num:
-                state[ch_name]["next_file_num"] = next_num
+        if state_key and next_num is not None and state_key in state:
+            if state[state_key].get("next_file_num") != next_num:
+                state[state_key]["next_file_num"] = next_num
                 updated += 1
     return updated
 
@@ -326,8 +358,7 @@ def main():
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
 
-    channels_map = load_channels_from_sync()
-    ext_to_channel = {ext.strip("/"): ch for ch, ext in channels_map.items()}
+    ext_to_channel, ext_to_state_key = load_extension_targets()
     target_exts = explicit_paths if explicit_paths else list(ext_to_channel.keys())
 
     print(
@@ -356,6 +387,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for ext, res in ex.map(scan_one, target_exts):
             ch_name = ext_to_channel.get(ext, "?")
+            state_key = ext_to_state_key.get(ext, ch_name)
             if res is None:
                 scan_errors.append(ext)
                 print(f"  [SCAN_ERR] {ext} ({ch_name})")
@@ -366,28 +398,31 @@ def main():
             qualifies = (cnt >= threshold) or (max_n >= threshold)
             scan_rows.append((max_n, cnt, ext, ch_name, qualifies))
             if qualifies:
-                qualifying.append((ext, ch_name, cnt, max_n))
+                qualifying.append((ext, ch_name, state_key, cnt, max_n))
 
     scan_rows.sort(reverse=True)
-    qualifying.sort(key=lambda r: (-r[2], -r[3], r[0]))
+    qualifying.sort(key=lambda r: (-r[3], -r[4], r[0]))
     print(f"\n=== SCAN COMPLETE: {len(scan_rows)}/{len(target_exts)} dirs (errors={len(scan_errors)}) | qualifying (>={threshold})={len(qualifying)} ===")
-    for ext, ch_name, cnt, max_n in qualifying:
+    for ext, ch_name, state_key, cnt, max_n in qualifying:
         to_del_cnt = max(0, cnt - keep_recent)
         to_keep_cnt = min(cnt, keep_recent)
-        print(f"  [QUALIFIES] {ext:12s} ({ch_name:24s}): count={cnt:4d}, max={max_n:3d} -> would delete {to_del_cnt:4d}, keep/renumber {to_keep_cnt:3d} (000..{max(0, to_keep_cnt-1):03d})")
+        print(f"  [QUALIFIES] {ext:12s} ({state_key:26s}): count={cnt:4d}, max={max_n:3d} -> would delete {to_del_cnt:4d}, keep/renumber {to_keep_cnt:3d} (000..{max(0, to_keep_cnt-1):03d})")
+
+    if dry_run:
+        print("\nTop 10 extensions by max file number / count:")
+        for max_n, cnt, ext, ch_name, qualifies in scan_rows[:10]:
+            print(f"  {ext:12s} ({ch_name:24s}): count={cnt:4d}, max={max_n:3d}, qualifies={qualifies}")
+        print("\n=== DRY RUN COMPLETE: No files modified and no state changed. ===")
+        return
 
     if not qualifying:
         print("No extensions reached the threshold. Nothing to do.")
         return
 
-    if dry_run:
-        print("\n=== DRY RUN COMPLETE: No files modified and no state changed. ===")
-        return
-
     print(f"\nStarting sequential rollover on {len(qualifying)} qualifying extensions...")
     results = []
-    for ext, ch_name, _, _ in qualifying:
-        res = rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batch_size)
+    for ext, ch_name, state_key, _, _ in qualifying:
+        res = rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batch_size, state_key=state_key)
         results.append(res)
 
     ok_count = sum(1 for r in results if r.get("ok"))
