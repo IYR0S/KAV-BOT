@@ -258,7 +258,7 @@ jobs:
               done_counter = 0
 
               def reset_one(ext):
-                  nonlocal done_counter
+                  global done_counter
                   ch = ext_to_channel.get(ext, "?")
                   path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
                   data = get_dir(path)
