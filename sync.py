@@ -1,3 +1,6 @@
+from array import array
+import wave
+import sys
 import os
 import re
 import json
@@ -13,7 +16,7 @@ from gtts import gTTS
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
-SPEECH_SPEED = 1.3
+SPEECH_SPEED = 1.3529
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 ACRONYMS_DB_FILE = "acronyms_db.json"
@@ -712,44 +715,54 @@ def format_line_for_tts(line):
     text = re.sub(r'(?<!\d):(?=\S)', ': ', text)
     text = re.sub(r'([.,?!])(?=[^\s0-9])', r'\1 ', text)
     text = re.sub(r'\s+', ' ', text).strip()
-    if text and text[-1] not in ".?!:":
+    if text and text[-1] not in ".?!:,;…״”":
         text += "."
     return text
 
 
-def split_long_sentence_naturally(text, max_len=95):
-    if len(text) <= max_len:
-        return [text]
-
+def tokenize_for_speech(text):
+    limit = gTTS.GOOGLE_TTS_MAX_CHARS
     parts = []
-    raw_sentences = re.split(r'(?<=[.?!:])\s+', text)
-    for sent in raw_sentences:
-        sent = sent.strip()
-        if not sent:
-            continue
-        if len(sent) <= max_len:
-            parts.append(sent)
-            continue
-        clauses = re.split(r'(?<=,)\s+', sent)
-        buf = ""
-        for cl in clauses:
-            if not buf:
-                buf = cl
-            elif len(buf) + 1 + len(cl) <= max_len:
-                buf += " " + cl
-            else:
-                parts.append(buf)
-                buf = cl
-        if buf:
-            while len(buf) > max_len:
-                cut = buf.rfind(" ", 0, max_len)
-                if cut == -1:
-                    cut = max_len
-                parts.append(buf[:cut].strip())
-                buf = buf[cut:].strip()
-            if buf:
-                parts.append(buf)
-    return [p for p in parts if p]
+    while len(text) > limit:
+        window = text[:limit + 1]
+        cut = 0
+        for marks in (r'[.!?…]', r'[,;:،؛—–]'):
+            boundaries = list(re.finditer(marks + r'["”»)]*(?=\s)', window))
+            if boundaries:
+                cut = boundaries[-1].end()
+                break
+        if not cut:
+            cut = window.rfind(" ")
+            if cut <= 0:
+                cut = limit
+        parts.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        parts.append(text)
+    return parts
+
+
+def soften_phone_audio(output_file):
+    """Apply a very short opening fade only; never remove quiet speech inside audio."""
+    with wave.open(output_file, "rb") as source:
+        params = source.getparams()
+        samples = array("h")
+        samples.frombytes(source.readframes(params.nframes))
+
+    if sys.byteorder != "little":
+        samples.byteswap()
+
+    fade_in = min(40, len(samples))
+    if fade_in > 1:
+        denominator = fade_in - 1
+        for index in range(fade_in):
+            samples[index] = round(samples[index] * index / denominator)
+
+    if sys.byteorder != "little":
+        samples.byteswap()
+    with wave.open(output_file, "wb") as result:
+        result.setparams(params)
+        result.writeframes(samples.tobytes())
 
 
 def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
@@ -795,14 +808,16 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
     ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
 
     try:
-        seg_idx = 0
         for line_i, line_text in enumerate(bounded_lines):
-            sub_chunks = split_long_sentence_naturally(line_text, max_len=95)
-            clean_line_text = " ".join(sub_chunks)
-            seg_file = f"temp_seg_{os.getpid()}_{seg_idx}.mp3"
-            seg_idx += 1
-            tts = gTTS(text=clean_line_text, lang="iw")
+            seg_file = f"temp_seg_{os.getpid()}_{line_i}.mp3"
+            print(
+                f"  TTS line {line_i + 1}/{len(bounded_lines)} ({len(line_text)} chars)",
+                flush=True,
+            )
+            tts = gTTS(text=line_text, lang="iw", tokenizer_func=tokenize_for_speech)
             tts.save(seg_file)
+            if not os.path.isfile(seg_file) or os.path.getsize(seg_file) < 128:
+                raise RuntimeError(f"Google TTS returned an empty segment for line {line_i + 1}")
             temp_files.append(seg_file)
             concat_entries.append(seg_file)
 
@@ -816,15 +831,42 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
                 abs_path = os.path.abspath(entry).replace("'", "'\\''")
                 f.write(f"file '{abs_path}'\n")
 
+        print("  Joining speech and converting once to phone WAV...", flush=True)
+        audio_filter = (
+            "afade=t=in:st=0:d=0.005,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
+            "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,"
+            "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
+            "aformat=sample_fmts=s16,asetpts=PTS-STARTPTS,apad=pad_len=200,"
+            f"atempo={speed},aformat=sample_fmts=s16,"
+            "highpass=f=240:p=2,lowpass=f=3450:p=2"
+        )
         subprocess.run(
             [
-                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
-                "-filter:a", f"atempo={speed},afade=t=in:st=0:d=0.03,apad=pad_dur=0.15",
-                "-ar", "8000", "-ac", "1", "-vn", output_file,
+                "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", list_file,
+                "-filter:a", audio_filter,
+                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=180,
+        )
+
+        with wave.open(output_file, "rb") as result:
+            params = result.getparams()
+            if (
+                params.nchannels != 1
+                or params.sampwidth != 2
+                or params.framerate != 8000
+                or params.nframes < 800
+            ):
+                raise RuntimeError("Generated WAV is incomplete or has an unexpected format")
+
+        soften_phone_audio(output_file)
+        print(
+            f"  Audio ready: {len(bounded_lines)} lines, {os.path.getsize(output_file)} bytes",
+            flush=True,
         )
         return os.path.exists(output_file) and os.path.getsize(output_file) > 0
     finally:
@@ -853,7 +895,7 @@ def get_yemot_dir_files(extension):
         numbered = []
         for f in files:
             name = f.get("name", "")
-            m = re.match(r'^(\d{3})\.(wav|mp3)$', name, re.IGNORECASE)
+            m = re.match(r'^(\d{3,})\.(wav|mp3)$', name, re.IGNORECASE)
             if m:
                 numbered.append((int(m.group(1)), name))
         numbered.sort(key=lambda x: x[0])
@@ -942,7 +984,7 @@ def rollover_extension_safely(extension, ch_state):
 
 
 def upload_to_yemot(local_file, extension, file_num):
-    yemot_filename = f"{file_num:03d}.mp3"
+    yemot_filename = f"{file_num:03d}.wav"
     try:
         with open(local_file, "rb") as f:
             resp = SESSION.post(
@@ -950,7 +992,7 @@ def upload_to_yemot(local_file, extension, file_num):
                 data={
                     "token": f"{PHONE_NUMBER}:{PASSWORD}",
                     "path": f"ivr2:{extension}/{yemot_filename}",
-                    "convertAudio": "1",
+                    "convertAudio": "0",
                 },
                 files={"file": f},
                 timeout=30,
@@ -1082,7 +1124,7 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                     break
                 next_num = ch_state.get("next_file_num", 0)
 
-            local_audio = f"temp_{state_key}_{post_id}.mp3"
+            local_audio = f"temp_{state_key}_{post_id}.wav"
             try:
                 ok_audio = generate_structured_audio(expanded_lines, local_audio, speed=SPEECH_SPEED)
                 if not ok_audio:
@@ -1108,7 +1150,7 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
 
             try:
                 if upload_to_yemot(local_audio, extension, next_num):
-                    print(f"  Uploaded {next_num:03d}.mp3 (post #{post_id})")
+                    print(f"  Uploaded {next_num:03d}.wav (post #{post_id})")
                     ch_state["next_file_num"] = next_num + 1
                     ch_state["last_post_id"] = post_id
                     seen_ids.add(post_id)
