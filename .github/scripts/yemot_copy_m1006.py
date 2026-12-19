@@ -186,8 +186,17 @@ def crawl_yemot_tree(client, max_workers=6):
                     print(f"[WARN] Failed to list directory: {p}")
                     continue
                 files = data.get("files") or []
+                messages = data.get("messages") or []
+                ini_files = data.get("ini") or []
                 dirs = data.get("dirs") or []
-                dir_entries[p] = {"files": files, "dirs": dirs}
+                ext_ini_raw = data.get("extIni")
+                dir_entries[p] = {
+                    "files": files,
+                    "messages": messages,
+                    "ini": ini_files,
+                    "dirs": dirs,
+                    "extIni": ext_ini_raw,
+                }
                 for sub in dirs:
                     sname = str(sub.get("name", "")).strip()
                     if not sname or sname in SKIP_DIRS or sname.startswith("."):
@@ -199,30 +208,54 @@ def crawl_yemot_tree(client, max_workers=6):
 
 
 def fetch_all_ext_inis(client, dir_entries, max_workers=6):
-    """Fetch ext.ini for every directory that contains one."""
-    ini_paths = []
-    for dpath, info in dir_entries.items():
-        for f in info["files"]:
-            if str(f.get("name", "")).lower() == "ext.ini":
-                ini_paths.append((dpath, join_yemot_path(dpath, f["name"])))
-                break
-
+    """Extract ext.ini key-values from GetIVR2Dir (extIni) or fetch via GetTextFile."""
     ini_map = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = {pool.submit(client.get_text_file, what): dpath for dpath, what in ini_paths}
-        for fut in concurrent.futures.as_completed(futs):
-            dpath = futs[fut]
-            ok, contents = fut.result()
-            if ok:
-                ini_map[dpath] = parse_ini_kv(contents)
+    need_fetch = []
+
+    for dpath, info in dir_entries.items():
+        ext_ini_raw = info.get("extIni")
+        if isinstance(ext_ini_raw, dict) and ext_ini_raw:
+            kv = {str(k).strip().lower(): str(v).strip() for k, v in ext_ini_raw.items()}
+            if "type" in kv:
+                ini_map[dpath] = kv
+                continue
+        elif isinstance(ext_ini_raw, str) and ext_ini_raw.strip():
+            kv = parse_ini_kv(ext_ini_raw)
+            if "type" in kv:
+                ini_map[dpath] = kv
+                continue
+
+        # Check if ext.ini is listed in either 'ini' or 'files'
+        has_ini_entry = False
+        ini_name = "ext.ini"
+        for f in (info.get("ini") or []) + (info.get("files") or []):
+            fname = str(f.get("name", ""))
+            if fname.lower() == "ext.ini":
+                has_ini_entry = True
+                ini_name = fname
+                break
+        if has_ini_entry or ext_ini_raw is None:
+            need_fetch.append((dpath, join_yemot_path(dpath, ini_name)))
+
+    if need_fetch:
+        print(f"Fetching ext.ini via GetTextFile for {len(need_fetch)} directories...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = {pool.submit(client.get_text_file, what): dpath for dpath, what in need_fetch}
+            for fut in concurrent.futures.as_completed(futs):
+                dpath = futs[fut]
+                ok, contents = fut.result()
+                if ok:
+                    ini_map[dpath] = parse_ini_kv(contents)
     return ini_map
 
 
-def find_m1006_files(files):
+def find_m1006_files(files, messages=None):
     matches = []
-    for f in files:
+    seen = set()
+    for f in (files or []) + (messages or []):
         name = str(f.get("name", ""))
-        if M1006_RE.fullmatch(name):
+        if M1006_RE.fullmatch(name) and name.lower() not in seen:
+            seen.add(name.lower())
             matches.append(
                 {
                     "name": name,
@@ -237,7 +270,7 @@ def verify_m1006_in_dir(client, dst_dir, expected_name=None):
     data = client.get_dir(dst_dir)
     if not data:
         return False, []
-    found = find_m1006_files(data.get("files") or [])
+    found = find_m1006_files(data.get("files") or [], data.get("messages") or [])
     if expected_name:
         ok = any(f["name"].lower() == expected_name.lower() for f in found)
     else:
@@ -268,8 +301,8 @@ def main():
     type_counts = {}
 
     for dpath in sorted(dir_entries.keys()):
-        files = dir_entries[dpath]["files"]
-        m_files = find_m1006_files(files)
+        info = dir_entries[dpath]
+        m_files = find_m1006_files(info.get("files"), info.get("messages"))
         for mf in m_files:
             all_m1006.append(
                 {
