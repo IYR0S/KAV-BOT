@@ -252,9 +252,25 @@ def fetch_all_ext_inis(client, dir_entries, max_workers=6):
 def find_m1006_files(files, messages=None):
     matches = []
     seen = set()
-    for f in (files or []) + (messages or []):
+    for f in (files or []):
         name = str(f.get("name", ""))
         if M1006_RE.fullmatch(name) and name.lower() not in seen:
+            if f.get("exists") is False:
+                continue
+            seen.add(name.lower())
+            matches.append(
+                {
+                    "name": name,
+                    "size": f.get("size"),
+                    "mtime": f.get("mtime"),
+                }
+            )
+    for f in (messages or []):
+        name = str(f.get("name", ""))
+        if M1006_RE.fullmatch(name) and name.lower() not in seen:
+            # Yemot GetIVR2Dir 'messages' lists placeholder templates with size=None / exists=False
+            if f.get("exists") is False or (f.get("size") is None and f.get("mtime") is None):
+                continue
             seen.add(name.lower())
             matches.append(
                 {
