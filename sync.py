@@ -1,3 +1,6 @@
+from array import array
+import wave
+import sys
 import os
 import re
 import json
@@ -13,14 +16,14 @@ from gtts import gTTS
 PHONE_NUMBER = os.environ["NAME"]
 PASSWORD = os.environ["PASS"]
 INITIAL_FETCH = 5
-SPEECH_SPEED = 1.3
+SPEECH_SPEED = 1.3529
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 ACRONYMS_DB_FILE = "acronyms_db.json"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
-ROLLOVER_THRESHOLD = 300
-KEEP_RECENT_FILES = 50
+ROLLOVER_THRESHOLD = 950
+KEEP_RECENT_FILES = 100
 MAX_TTS_CHARS = 2500
 MAX_TTS_RETRIES = 3
 
@@ -108,15 +111,22 @@ DROP_POST_PATTERNS_BY_TARGET = {
 
 STRIP_LINE_PATTERNS_BY_TARGET = {
     ("pushiya_com", "3/1/0"): [
-        re.compile(r'פוש\s+של'),
         re.compile(r'כל\s+הפושים\s+בזמן\s+אמת'),
     ],
     ("SportiyaNews", "3/2/0"): [
-        re.compile(r'פוש\s+של'),
         re.compile(r'כל\s+הפושים\s+בזמן\s+אמת'),
     ],
     ("SportiyaNews", "2/2/0"): [
         re.compile(r'כל\s+הפושים\s+בזמן\s+אמת'),
+    ],
+}
+
+STRIP_TEXT_PATTERNS_BY_TARGET = {
+    ("pushiya_com", "3/1/0"): [
+        re.compile(r'פוש\s+של\s*'),
+    ],
+    ("SportiyaNews", "3/2/0"): [
+        re.compile(r'פוש\s+של\s*'),
     ],
 }
 
@@ -530,6 +540,7 @@ def extract_clean_lines_from_html(msg_text_div, channel_name=None, extension=Non
     raw_lines = raw_full_text.split("\n")
 
     target_strip_patterns = STRIP_LINE_PATTERNS_BY_TARGET.get((channel_name, extension), [])
+    target_strip_text_patterns = STRIP_TEXT_PATTERNS_BY_TARGET.get((channel_name, extension), [])
 
     anchor_texts_with_href = set()
     for a in soup_copy.find_all("a", href=True):
@@ -545,6 +556,11 @@ def extract_clean_lines_from_html(msg_text_div, channel_name=None, extension=Non
             continue
 
         if any(pat.search(orig_line) for pat in target_strip_patterns):
+            continue
+
+        for pat in target_strip_text_patterns:
+            orig_line = pat.sub("", orig_line).strip()
+        if not orig_line:
             continue
 
         line_has_link = bool(LINK_PATTERN.search(orig_line))
@@ -720,13 +736,18 @@ def is_similar_to_recent(norm_text, recent_fingerprints):
 
 def _replace_full_date(match):
     day = int(match.group(1))
-    month = int(match.group(2))
-    year_str = match.group(3)
+    sep = match.group(2)
+    month = int(match.group(3))
+    year_str = match.group(4)
     if not (1 <= day <= 31 and 1 <= month <= 12):
         return match.group(0)
     if len(year_str) == 2:
+        if sep == "-":
+            return match.group(0)
         year_num = int(year_str)
         year_str = f"20{year_str}" if year_num <= 49 else f"19{year_str}"
+    elif not (1900 <= int(year_str) <= 2099):
+        return match.group(0)
     return f"{day} {HEBREW_MONTHS_ORDINAL[month]} {year_str}"
 
 
@@ -735,7 +756,7 @@ def normalize_numbers_and_dates(text):
         return text
 
     text = re.sub(
-        r'(?<!\d)(\d{1,2})[./\-](\d{1,2})[./\-](\d{4}|\d{2})(?!\d)',
+        r'(?<!\d)(\d{1,2})([./\-])(\d{1,2})\2(\d{4}|\d{2})(?!\d)',
         _replace_full_date,
         text,
     )
@@ -758,6 +779,7 @@ def normalize_numbers_and_dates(text):
         text,
     )
 
+    text = re.sub(r'\b(1)[-–—]([78]00)[-–—](\d{3})[-–—](\d{3})\b', r'\1 \2 \3 \4', text)
     text = re.sub(r'\b(0\d{1,2})[-–—](\d{7})\b', r'\1 \2', text)
     text = re.sub(r'\b(0\d{1,2})[-–—](\d{3})[-–—](\d{4})\b', r'\1 \2 \3', text)
 
@@ -779,6 +801,7 @@ def format_line_for_tts(line):
     if not text:
         return ""
     text = normalize_numbers_and_dates(text)
+    text = re.sub(r'(?<=[^\d\s])\s*/\s*(?=[^\d\s])', ', ', text)
     text = re.sub(r'\s*[|•]\s*', ', ', text)
     text = re.sub(r'\s+[–—-]\s+', ', ', text)
     text = re.sub(r'(?<!\d):(?=\S)', ': ', text)
@@ -789,7 +812,8 @@ def format_line_for_tts(line):
     return text
 
 
-def tokenize_for_speech(text, limit=180):
+def tokenize_for_speech(text):
+    limit = gTTS.GOOGLE_TTS_MAX_CHARS
     parts = []
     while len(text) > limit:
         window = text[:limit + 1]
@@ -801,8 +825,8 @@ def tokenize_for_speech(text, limit=180):
                 break
         if not cut:
             cut = window.rfind(" ")
-        if cut <= 0:
-            cut = limit
+            if cut <= 0:
+                cut = limit
         parts.append(text[:cut].rstrip())
         text = text[cut:].lstrip()
     if text:
@@ -810,24 +834,26 @@ def tokenize_for_speech(text, limit=180):
     return parts
 
 
-def trim_chunk_edges(input_mp3, output_mp3):
-    trim_filter = (
-        "silenceremove=start_periods=1:start_duration=0:start_threshold=-42dB,"
-        "areverse,"
-        "silenceremove=start_periods=1:start_duration=0:start_threshold=-42dB,"
-        "areverse"
-    )
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-i", input_mp3, "-filter:a", trim_filter,
-            "-ar", "24000", "-ac", "1", "-q:a", "4", output_mp3,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        timeout=60,
-    )
+def soften_phone_audio(output_file):
+    with wave.open(output_file, "rb") as source:
+        params = source.getparams()
+        samples = array("h")
+        samples.frombytes(source.readframes(params.nframes))
+
+    if sys.byteorder != "little":
+        samples.byteswap()
+
+    fade_in = min(40, len(samples))
+    if fade_in > 1:
+        denominator = fade_in - 1
+        for index in range(fade_in):
+            samples[index] = round(samples[index] * index / denominator)
+
+    if sys.byteorder != "little":
+        samples.byteswap()
+    with wave.open(output_file, "wb") as result:
+        result.setparams(params)
+        result.writeframes(samples.tobytes())
 
 
 def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
@@ -874,22 +900,17 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
 
     try:
         for line_i, line_text in enumerate(bounded_lines):
-            chunks = tokenize_for_speech(line_text, limit=180)
-            for chunk_i, chunk_text in enumerate(chunks):
-                raw_chunk = f"temp_raw_{os.getpid()}_{line_i}_{chunk_i}.mp3"
-                trimmed_chunk = f"temp_trim_{os.getpid()}_{line_i}_{chunk_i}.mp3"
-                tts = gTTS(text=chunk_text, lang="iw")
-                tts.save(raw_chunk)
-                if not os.path.isfile(raw_chunk) or os.path.getsize(raw_chunk) < 128:
-                    raise RuntimeError(f"Google TTS returned an empty segment for line {line_i + 1}")
-                temp_files.append(raw_chunk)
-
-                trim_chunk_edges(raw_chunk, trimmed_chunk)
-                if not os.path.isfile(trimmed_chunk) or os.path.getsize(trimmed_chunk) < 64:
-                    concat_entries.append(raw_chunk)
-                else:
-                    temp_files.append(trimmed_chunk)
-                    concat_entries.append(trimmed_chunk)
+            seg_file = f"temp_seg_{os.getpid()}_{line_i}.mp3"
+            print(
+                f"  TTS line {line_i + 1}/{len(bounded_lines)} ({len(line_text)} chars)",
+                flush=True,
+            )
+            tts = gTTS(text=line_text, lang="iw", tokenizer_func=tokenize_for_speech)
+            tts.save(seg_file)
+            if not os.path.isfile(seg_file) or os.path.getsize(seg_file) < 128:
+                raise RuntimeError(f"Google TTS returned an empty segment for line {line_i + 1}")
+            temp_files.append(seg_file)
+            concat_entries.append(seg_file)
 
             if line_i < len(bounded_lines) - 1:
                 concat_entries.append(silence_file)
@@ -901,17 +922,42 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
                 abs_path = os.path.abspath(entry).replace("'", "'\\''")
                 f.write(f"file '{abs_path}'\n")
 
+        print("  Joining speech and converting once to phone WAV...", flush=True)
+        audio_filter = (
+            "afade=t=in:st=0:d=0.005,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
+            "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,"
+            "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
+            "aformat=sample_fmts=s16,asetpts=PTS-STARTPTS,apad=pad_len=200,"
+            f"atempo={speed},aformat=sample_fmts=s16,"
+            "highpass=f=240:p=2,lowpass=f=3450:p=2"
+        )
         subprocess.run(
             [
                 "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", list_file,
-                "-filter:a", f"atempo={speed},afade=t=in:st=0:d=0.02,apad=pad_dur=0.12",
-                "-ar", "8000", "-ac", "1", "-vn", output_file,
+                "-filter:a", audio_filter,
+                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
             ],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            timeout=90,
+            timeout=180,
+        )
+
+        with wave.open(output_file, "rb") as result:
+            params = result.getparams()
+            if (
+                params.nchannels != 1
+                or params.sampwidth != 2
+                or params.framerate != 8000
+                or params.nframes < 800
+            ):
+                raise RuntimeError("Generated WAV is incomplete or has an unexpected format")
+
+        soften_phone_audio(output_file)
+        print(
+            f"  Audio ready: {len(bounded_lines)} lines, {os.path.getsize(output_file)} bytes",
+            flush=True,
         )
         return os.path.exists(output_file) and os.path.getsize(output_file) > 0
     finally:
@@ -940,7 +986,7 @@ def get_yemot_dir_files(extension):
         numbered = []
         for f in files:
             name = f.get("name", "")
-            m = re.match(r'^(\d{3})\.(wav|mp3)$', name, re.IGNORECASE)
+            m = re.match(r'^(\d{3,})\.(wav|mp3)$', name, re.IGNORECASE)
             if m:
                 numbered.append((int(m.group(1)), name))
         numbered.sort(key=lambda x: x[0])
@@ -1042,7 +1088,7 @@ def rollover_extension_safely(extension, ch_state):
 
 
 def upload_to_yemot(local_file, extension, file_num):
-    yemot_filename = f"{file_num:03d}.mp3"
+    yemot_filename = f"{file_num:03d}.wav"
     try:
         with open(local_file, "rb") as f:
             resp = SESSION.post(
@@ -1050,7 +1096,7 @@ def upload_to_yemot(local_file, extension, file_num):
                 data={
                     "token": f"{PHONE_NUMBER}:{PASSWORD}",
                     "path": f"ivr2:{extension}/{yemot_filename}",
-                    "convertAudio": "1",
+                    "convertAudio": "0",
                 },
                 files={"file": f},
                 timeout=30,
@@ -1182,12 +1228,17 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                     break
                 next_num = ch_state.get("next_file_num", 0)
 
-            local_audio = f"temp_{state_key}_{post_id}.mp3"
+            local_audio = f"temp_{state_key}_{post_id}.wav"
             try:
                 ok_audio = generate_structured_audio(expanded_lines, local_audio, speed=SPEECH_SPEED)
                 if not ok_audio:
                     raise RuntimeError("Empty audio output")
             except Exception as e:
+                if os.path.exists(local_audio):
+                    try:
+                        os.remove(local_audio)
+                    except Exception:
+                        pass
                 fails = tts_failures.get(str(post_id), 0) + 1
                 tts_failures[str(post_id)] = fails
                 print(f"  TTS error on post #{post_id} (attempt {fails}/{MAX_TTS_RETRIES}): {e}")
@@ -1197,18 +1248,13 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                     seen_ids.add(post_id)
                     tts_failures.pop(str(post_id), None)
                     state_changed = True
+                    continue
                 else:
                     break
-                if os.path.exists(local_audio):
-                    try:
-                        os.remove(local_audio)
-                    except Exception:
-                        pass
-                continue
 
             try:
                 if upload_to_yemot(local_audio, extension, next_num):
-                    print(f"  Uploaded {next_num:03d}.mp3 (post #{post_id})")
+                    print(f"  Uploaded {next_num:03d}.wav (post #{post_id})")
                     ch_state["next_file_num"] = next_num + 1
                     ch_state["last_post_id"] = post_id
                     seen_ids.add(post_id)
