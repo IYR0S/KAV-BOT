@@ -1,0 +1,46 @@
+name: Copy M1006 to Yemot Playfile Extensions
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'scan (read-only) or apply (copy M1006 to playfile extensions missing it)'
+        required: true
+        default: 'scan'
+        type: choice
+        options:
+          - scan
+          - apply
+      source_path:
+        description: 'Optional explicit source path (e.g. ivr2:2/1/0/M1006.wav). Leave empty to auto-detect.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yemot-copy-m1006
+  cancel-in-progress: false
+
+jobs:
+  copy-m1006:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Scan or Copy M1006 to Playfile Extensions
+        env:
+          YEMOT_NAME: ${{ secrets.NAME }}
+          YEMOT_PASS: ${{ secrets.PASS }}
+          MODE: ${{ inputs.mode }}
+          SOURCE_PATH: ${{ inputs.source_path }}
+        run: python3 -u .github/scripts/yemot_copy_m1006.py
