@@ -299,6 +299,21 @@ CORE_ACRONYMS = {
     'CTO': "סמנכל טכנולוגיות",
 }
 
+HEBREW_MONTHS_ORDINAL = {
+    1: "לראשון",
+    2: "לשני",
+    3: "לשלישי",
+    4: "לרביעי",
+    5: "לחמישי",
+    6: "לשישי",
+    7: "לשביעי",
+    8: "לשמיני",
+    9: "לתשיעי",
+    10: "לעשירי",
+    11: "לאחד עשר",
+    12: "לשנים עשר",
+}
+
 HEBREW_PREFIXES = ["ול", "וה", "וב", "ומ", "וש", "וכ", "מה", "שה", "כש", "לה", "בה", "ב", "ל", "ה", "מ", "ש", "כ", "ו"]
 
 SESSION = requests.Session()
@@ -459,7 +474,7 @@ def save_state(state):
 
 def strip_emojis_and_symbols(text):
     text = BIDI_CONTROL_PATTERN.sub("", text)
-    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,?!:;"\'״׳()\-–—|•%\n]', ' ', text)
+    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,?!:;"\'״׳()\-–—|•%/\n]', ' ', text)
     return text
 
 
@@ -467,7 +482,7 @@ def normalize_for_compare(text):
     text = LINK_PATTERN.sub(" ", text)
     text = TAG_PATTERN.sub(" ", text)
     text = strip_emojis_and_symbols(text)
-    text = re.sub(r'[.,?!:;"\'״׳()\-–—|•%]', ' ', text)
+    text = re.sub(r'[.,?!:;"\'״׳()\-–—|•%/]', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip().lower()
     return text
 
@@ -706,10 +721,74 @@ def is_similar_to_recent(norm_text, recent_fingerprints):
     return False
 
 
+def _replace_full_date(match):
+    day = int(match.group(1))
+    sep = match.group(2)
+    month = int(match.group(3))
+    year_str = match.group(4)
+    if not (1 <= day <= 31 and 1 <= month <= 12):
+        return match.group(0)
+    if len(year_str) == 2:
+        if sep == "-":
+            return match.group(0)
+        year_num = int(year_str)
+        year_str = f"20{year_str}" if year_num <= 49 else f"19{year_str}"
+    elif not (1900 <= int(year_str) <= 2099):
+        return match.group(0)
+    return f"{day} {HEBREW_MONTHS_ORDINAL[month]} {year_str}"
+
+
+def normalize_numbers_and_dates(text):
+    if not text:
+        return text
+
+    text = re.sub(
+        r'(?<!\d)(\d{1,2})([./\-])(\d{1,2})\2(\d{4}|\d{2})(?!\d)',
+        _replace_full_date,
+        text,
+    )
+
+    def _replace_short_date(match):
+        raw = match.group(0)
+        if raw == "24/7":
+            return "עשרים וארבע שבע"
+        day = int(match.group(1))
+        month = int(match.group(2))
+        if not (1 <= day <= 31 and 1 <= month <= 12):
+            return raw
+        if match.group(2) in ("2", "3", "4") and day < month:
+            return raw
+        return f"{day} {HEBREW_MONTHS_ORDINAL[month]}"
+
+    text = re.sub(
+        r'(?<!\d)(\d{1,2})/(\d{1,2})(?![\d/])',
+        _replace_short_date,
+        text,
+    )
+
+    text = re.sub(r'\b(1)[-–—]([78]00)[-–—](\d{3})[-–—](\d{3})\b', r'\1 \2 \3 \4', text)
+    text = re.sub(r'\b(0\d{1,2})[-–—](\d{7})\b', r'\1 \2', text)
+    text = re.sub(r'\b(0\d{1,2})[-–—](\d{3})[-–—](\d{4})\b', r'\1 \2 \3', text)
+
+    text = re.sub(r'(?<=\d)\s*[-–—]\s*(?=\d)', ', ', text)
+
+    def _replace_score_colon(match):
+        left, right = int(match.group(1)), int(match.group(2))
+        if left > 23 or right > 59:
+            return f"{left}, {right}"
+        return match.group(0)
+
+    text = re.sub(r'(?<!\d)(\d{1,3}):(\d{1,3})(?!\d)', _replace_score_colon, text)
+
+    return text
+
+
 def format_line_for_tts(line):
     text = line.strip()
     if not text:
         return ""
+    text = normalize_numbers_and_dates(text)
+    text = re.sub(r'(?<=[^\d\s])\s*/\s*(?=[^\d\s])', ', ', text)
     text = re.sub(r'\s*[|•]\s*', ', ', text)
     text = re.sub(r'\s+[–—-]\s+', ', ', text)
     text = re.sub(r'(?<!\d):(?=\S)', ': ', text)
@@ -1143,6 +1222,11 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                 if not ok_audio:
                     raise RuntimeError("Empty audio output")
             except Exception as e:
+                if os.path.exists(local_audio):
+                    try:
+                        os.remove(local_audio)
+                    except Exception:
+                        pass
                 fails = tts_failures.get(str(post_id), 0) + 1
                 tts_failures[str(post_id)] = fails
                 print(f"  TTS error on post #{post_id} (attempt {fails}/{MAX_TTS_RETRIES}): {e}")
@@ -1152,14 +1236,9 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                     seen_ids.add(post_id)
                     tts_failures.pop(str(post_id), None)
                     state_changed = True
+                    continue
                 else:
                     break
-                if os.path.exists(local_audio):
-                    try:
-                        os.remove(local_audio)
-                    except Exception:
-                        pass
-                continue
 
             try:
                 if upload_to_yemot(local_audio, extension, next_num):
