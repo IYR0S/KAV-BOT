@@ -43,6 +43,7 @@ jobs:
           RUN_MODE: auto
           THRESHOLD: '200'
           KEEP_RECENT: '200'
+          RENUMBER_THRESHOLD: '700'
           BATCH_SIZE: '30'
         run: python3 -u .github/scripts/yemot_nightly_rollover.py
 

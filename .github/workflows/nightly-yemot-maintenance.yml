@@ -12,9 +12,14 @@ on:
         default: '200'
         type: string
       keep_recent:
-        description: 'Newest recordings to keep and renumber chronologically 000..N-1 (default 200)'
+        description: 'Newest recordings to keep (default 200)'
         required: false
         default: '200'
+        type: string
+      renumber_threshold:
+        description: 'Only renumber kept files back to 000..N-1 when max file number reaches this value (default 700)'
+        required: false
+        default: '700'
         type: string
       batch_size:
         description: 'Files per FileAction delete batch (default 30)'
@@ -58,6 +63,7 @@ jobs:
           YEMOT_PASS: ${{ secrets.PASS }}
           THRESHOLD: ${{ inputs.threshold || '200' }}
           KEEP_RECENT: ${{ inputs.keep_recent || '200' }}
+          RENUMBER_THRESHOLD: ${{ inputs.renumber_threshold || '700' }}
           BATCH_SIZE: ${{ inputs.batch_size || '30' }}
           PATHS: ${{ inputs.paths || '' }}
           DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}

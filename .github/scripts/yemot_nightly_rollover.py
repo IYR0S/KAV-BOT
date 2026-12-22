@@ -63,17 +63,31 @@ def should_run_at_israel_hour(event_name, now_utc=None, target_hour=5, max_hour=
     return True, now_il
 
 
-def extension_qualifies(nw, threshold, keep_recent):
-    """Return True when an extension exceeds the message cap or needs renumbering below threshold."""
+def extension_actions_needed(nw, threshold, keep_recent, renumber_threshold=700):
+    """Return (needs_delete, needs_renumber) for a directory's sorted numeric wavs.
+
+    - needs_delete: True when count exceeds the cap (e.g. >200 for threshold=200, keep_recent=200).
+    - needs_renumber: True when highest file number reaches renumber_threshold (default 700),
+      so filenames stay safely below Yemot's 999 limit without spending 8-10 min/channel
+      moving 200 files every single morning.
+    """
     if not nw:
-        return False
+        return False, False
     cnt = len(nw)
     max_n = nw[-1][0]
     if threshold <= keep_recent:
-        # e.g. threshold=200, keep_recent=200: 000..199 (cnt=200, max=199) does NOT trigger;
-        # 201+ files (cnt>200) or numbering >=200 triggers cleanup/renumbering down to 000..199.
-        return (cnt > threshold) or (max_n >= threshold)
-    return (cnt >= threshold) or (max_n >= threshold)
+        needs_delete = cnt > threshold
+    else:
+        needs_delete = cnt >= threshold
+    needs_renumber = max_n >= renumber_threshold
+    return needs_delete, needs_renumber
+
+
+def extension_qualifies(nw, threshold, keep_recent, renumber_threshold=700):
+    needs_delete, needs_renumber = extension_actions_needed(
+        nw, threshold, keep_recent, renumber_threshold=renumber_threshold
+    )
+    return needs_delete or needs_renumber
 
 
 def load_extension_targets(sync_path="sync.py"):
@@ -262,7 +276,9 @@ class YemotClient:
         return False, {"responseStatus": "FAILED"}
 
 
-def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batch_size, state_key=None):
+def rollover_single_extension(
+    client, ext, ch_name, threshold, keep_recent, batch_size, state_key=None, renumber_threshold=700
+):
     effective_key = state_key or ch_name
     path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
     data = client.get_dir(path)
@@ -271,12 +287,14 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
 
     nw, ini, mf, oth = classify_files(data.get("files"))
     before_protected = sorted(ini + mf + oth)
-    qualifies = extension_qualifies(nw, threshold, keep_recent)
-    if not qualifies:
+    needs_delete, needs_renumber = extension_actions_needed(
+        nw, threshold, keep_recent, renumber_threshold=renumber_threshold
+    )
+    if not (needs_delete or needs_renumber):
         return {
             "ext": ext, "ch": ch_name, "state_key": effective_key, "ok": True, "skipped": True,
             "count": len(nw), "max_num": nw[-1][0] if nw else -1,
-            "next_file_num": None,
+            "next_file_num": (nw[-1][0] + 1) if nw else 0,
         }
 
     t_ext = time.time()
@@ -289,31 +307,34 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
         client.delete_numeric_wavs(to_delete[i:i + batch_size])
 
     # Step 2: Re-fetch directory and run up to 3 cleanup passes for any un-deleted old files
-    after_del = client.get_dir(path)
-    if not after_del:
-        return {"ext": ext, "ch": ch_name, "ok": False, "err": "post-delete get_dir failed", "next_file_num": None}
-
-    cur_nw, cur_ini, cur_mf, cur_oth = classify_files(after_del.get("files"))
-    for retry_pass in range(3):
-        stragglers_old = [f"{path}/{name}" for _, name in cur_nw if name not in keep_names]
-        if not stragglers_old:
-            break
-        print(f"    Old-file cleanup pass {retry_pass + 1} on {ext}: {len(stragglers_old)} remaining...")
-        sub_bs = min(15, batch_size)
-        for j in range(0, len(stragglers_old), sub_bs):
-            client.delete_numeric_wavs(stragglers_old[j:j + sub_bs])
+    if to_delete:
         after_del = client.get_dir(path)
         if not after_del:
-            return {"ext": ext, "ch": ch_name, "ok": False, "err": "cleanup get_dir failed", "next_file_num": None}
+            return {"ext": ext, "ch": ch_name, "state_key": effective_key, "ok": False, "err": "post-delete get_dir failed", "next_file_num": None}
         cur_nw, cur_ini, cur_mf, cur_oth = classify_files(after_del.get("files"))
+        for retry_pass in range(3):
+            stragglers_old = [f"{path}/{name}" for _, name in cur_nw if name not in keep_names]
+            if not stragglers_old:
+                break
+            print(f"    Old-file cleanup pass {retry_pass + 1} on {ext}: {len(stragglers_old)} remaining...")
+            sub_bs = min(15, batch_size)
+            for j in range(0, len(stragglers_old), sub_bs):
+                client.delete_numeric_wavs(stragglers_old[j:j + sub_bs])
+            after_del = client.get_dir(path)
+            if not after_del:
+                return {"ext": ext, "ch": ch_name, "state_key": effective_key, "ok": False, "err": "cleanup get_dir failed", "next_file_num": None}
+            cur_nw, cur_ini, cur_mf, cur_oth = classify_files(after_del.get("files"))
+    else:
+        after_del = data
+        cur_nw, cur_ini, cur_mf, cur_oth = nw, ini, mf, oth
 
-    # Safety collision & chronological-order check before renaming:
-    # Ensure NO old non-kept files remain (whether blocking 0..len-1 or sitting above len-1).
+    # Safety collision & chronological-order check before optional renumbering:
     kept_remaining = [(num, name) for num, name in cur_nw if name in keep_names]
     non_kept_nums = sorted(num for num, name in cur_nw if name not in keep_names)
     blocked_slots = sorted(set(range(len(kept_remaining))) & set(non_kept_nums))
 
     move_failed = False
+    did_renumber = False
     if non_kept_nums:
         print(
             f"  [WARN] {ext} ({ch_name}): {len(non_kept_nums)} old files failed to delete "
@@ -321,9 +342,10 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
             "skipping rename to avoid overwriting or inverting chronological order."
         )
         move_failed = True
-    else:
-        # Step 3: Renumber kept files chronologically ascending 000.wav .. {k-1:03d}.wav
-        # Track occupied slots so an earlier failed move can NEVER cause a later move to overwrite it.
+    elif needs_renumber:
+        # Step 3: Only renumber kept files chronologically ascending 000.wav .. {k-1:03d}.wav
+        # when max_num >= renumber_threshold, keeping filenames safely below Yemot's 999 cap.
+        did_renumber = True
         occupied_slots = {num for num, _ in kept_remaining}
         for new_slot, (old_num, old_name) in enumerate(kept_remaining):
             src = f"{path}/{old_name}"
@@ -347,11 +369,14 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
                 move_failed = True
 
     # Step 4: Final directory verification
-    after_mv = client.get_dir(path)
-    if not after_mv:
-        return {"ext": ext, "ch": ch_name, "ok": False, "err": "post-move get_dir failed", "next_file_num": None}
+    if did_renumber:
+        after_mv = client.get_dir(path)
+        if not after_mv:
+            return {"ext": ext, "ch": ch_name, "state_key": effective_key, "ok": False, "err": "post-move get_dir failed", "next_file_num": None}
+        after_nw, after_ini, after_mf, after_oth = classify_files(after_mv.get("files"))
+    else:
+        after_nw, after_ini, after_mf, after_oth = cur_nw, cur_ini, cur_mf, cur_oth
 
-    after_nw, after_ini, after_mf, after_oth = classify_files(after_mv.get("files"))
     after_protected = sorted(after_ini + after_mf + after_oth)
     protected_intact = set(before_protected).issubset(set(after_protected))
     new_max = after_nw[-1][0] if after_nw else -1
@@ -359,8 +384,9 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
 
     ok_final = protected_intact and (not non_kept_nums) and (not move_failed) and (len(after_nw) == len(to_keep))
     ext_sec = time.time() - t_ext
+    action_tag = "DEL+RENUM" if (to_delete and did_renumber) else ("RENUM" if did_renumber else "DEL-ONLY")
     print(
-        f"  [{'OK  ' if ok_final else 'WARN'}] {ext:12s} ({ch_name:24s}): "
+        f"  [{'OK  ' if ok_final else 'WARN'}] {ext:12s} ({ch_name:24s}) [{action_tag:9s}]: "
         f"before={len(nw):4d} (max={nw[-1][0]:3d}) -> deleted={len(to_delete) - len(non_kept_nums):4d}, "
         f"kept={len(after_nw):3d}, new_max={new_max:3d}, next={new_next_num:3d} ({ext_sec:.1f}s) | intact={protected_intact}"
     )
@@ -378,18 +404,20 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
     }
 
 
-def update_state_dict(state, rollover_results):
+def update_state_dict(state, rollover_results, scanned_next_map=None):
     """Update ONLY next_file_num in state; never reset last_post_id or learned_endings."""
-    updated = 0
+    desired_next = dict(scanned_next_map or {})
     for res in rollover_results:
-        if res.get("skipped"):
-            continue
         state_key = res.get("state_key") or res.get("ch")
         next_num = res.get("next_file_num")
-        if state_key and next_num is not None and state_key in state:
-            if state[state_key].get("next_file_num") != next_num:
-                state[state_key]["next_file_num"] = next_num
-                updated += 1
+        if state_key and next_num is not None:
+            desired_next[state_key] = next_num
+
+    updated = 0
+    for state_key, next_num in desired_next.items():
+        if state_key in state and state[state_key].get("next_file_num") != next_num:
+            state[state_key]["next_file_num"] = next_num
+            updated += 1
     return updated
 
 
@@ -406,6 +434,7 @@ def main():
 
     threshold = max(1, int(os.environ.get("THRESHOLD") or "200"))
     keep_recent = max(1, int(os.environ.get("KEEP_RECENT") or "200"))
+    renumber_threshold = max(keep_recent, int(os.environ.get("RENUMBER_THRESHOLD") or "700"))
     batch_size = max(1, min(50, int(os.environ.get("BATCH_SIZE") or "30")))
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
@@ -415,7 +444,8 @@ def main():
 
     print(
         f"Nightly Yemot Maintenance | IL time: {now_il.strftime('%Y-%m-%d %H:%M %Z')} | "
-        f"threshold={threshold} | keep_recent={keep_recent} | batch_size={batch_size} | dry_run={dry_run} | dirs={len(target_exts)}"
+        f"threshold={threshold} | keep_recent={keep_recent} | renumber_at={renumber_threshold} | "
+        f"batch_size={batch_size} | dry_run={dry_run} | dirs={len(target_exts)}"
     )
 
     client = YemotClient(
@@ -424,10 +454,11 @@ def main():
         use_login=(not dry_run),
     )
 
-    # Read-only parallel scan to find extensions exceeding threshold
+    # Read-only parallel scan to find extensions exceeding threshold or renumber_threshold
     scan_rows = []
     qualifying = []
     scan_errors = []
+    scanned_next_map = {}
 
     def scan_one(ext):
         path = f"ivr2:{ext}" if not ext.startswith("ivr2:") else ext
@@ -447,40 +478,58 @@ def main():
             nw, ini, mf, oth = res
             cnt = len(nw)
             max_n = nw[-1][0] if nw else -1
-            qualifies = extension_qualifies(nw, threshold, keep_recent)
-            scan_rows.append((max_n, cnt, ext, ch_name, qualifies))
+            scanned_next_map[state_key] = (max_n + 1) if nw else 0
+            needs_del, needs_renum = extension_actions_needed(
+                nw, threshold, keep_recent, renumber_threshold=renumber_threshold
+            )
+            qualifies = needs_del or needs_renum
+            scan_rows.append((cnt, max_n, ext, ch_name, qualifies))
             if qualifies:
-                qualifying.append((ext, ch_name, state_key, cnt, max_n))
+                qualifying.append((ext, ch_name, state_key, cnt, max_n, needs_del, needs_renum))
 
     scan_rows.sort(reverse=True)
-    qualifying.sort(key=lambda r: (-r[3], -r[4], r[0]))
+    # Process fast delete-only extensions first, then renumber extensions
+    qualifying.sort(key=lambda r: (r[6], -r[3], -r[4], r[0]))
     op_label = ">" if threshold <= keep_recent else ">="
-    print(f"\n=== SCAN COMPLETE: {len(scan_rows)}/{len(target_exts)} dirs (errors={len(scan_errors)}) | qualifying ({op_label}{threshold})={len(qualifying)} ===")
-    for ext, ch_name, state_key, cnt, max_n in qualifying:
-        to_del_cnt = max(0, cnt - keep_recent)
+    print(
+        f"\n=== SCAN COMPLETE: {len(scan_rows)}/{len(target_exts)} dirs (errors={len(scan_errors)}) | "
+        f"qualifying ({op_label}{threshold} or max>={renumber_threshold})={len(qualifying)} ==="
+    )
+    for ext, ch_name, state_key, cnt, max_n, needs_del, needs_renum in qualifying:
+        to_del_cnt = max(0, cnt - keep_recent) if needs_del else 0
         to_keep_cnt = min(cnt, keep_recent)
-        print(f"  [QUALIFIES] {ext:12s} ({state_key:26s}): count={cnt:4d}, max={max_n:3d} -> would delete {to_del_cnt:4d}, keep/renumber {to_keep_cnt:3d} (000..{max(0, to_keep_cnt-1):03d})")
+        mode_str = "delete+renumber" if (to_del_cnt and needs_renum) else ("renumber-only" if needs_renum else "delete-only (fast)")
+        print(
+            f"  [QUALIFIES] {ext:12s} ({state_key:26s}): count={cnt:4d}, max={max_n:3d} -> "
+            f"{mode_str}: delete {to_del_cnt:4d}, keep {to_keep_cnt:3d}"
+        )
 
     if dry_run:
-        print("\nTop 15 extensions by max file number / count:")
-        for max_n, cnt, ext, ch_name, qualifies in scan_rows[:15]:
+        print("\nTop 15 extensions by count / max file number:")
+        for cnt, max_n, ext, ch_name, qualifies in scan_rows[:15]:
             print(f"  {ext:12s} ({ch_name:24s}): count={cnt:4d}, max={max_n:3d}, qualifies={qualifies}")
         print("\n=== DRY RUN COMPLETE: No files modified and no state changed. ===")
         return
 
     today_str = now_il.strftime("%Y-%m-%d")
 
-    if not qualifying:
-        print("No extensions exceeded the threshold. Nothing to do.")
-        if not explicit_paths and not scan_errors:
-            write_last_nightly_date(today_str)
-        return
-
-    print(f"\nStarting sequential rollover on {len(qualifying)} qualifying extensions...")
     results = []
-    for ext, ch_name, state_key, _, _ in qualifying:
-        res = rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batch_size, state_key=state_key)
-        results.append(res)
+    if not qualifying:
+        print("No extensions exceeded the threshold. Syncing state if needed.")
+    else:
+        print(f"\nStarting sequential maintenance on {len(qualifying)} qualifying extensions...")
+        for ext, ch_name, state_key, _, _, _, _ in qualifying:
+            res = rollover_single_extension(
+                client,
+                ext,
+                ch_name,
+                threshold,
+                keep_recent,
+                batch_size,
+                state_key=state_key,
+                renumber_threshold=renumber_threshold,
+            )
+            results.append(res)
 
     ok_count = sum(1 for r in results if r.get("ok"))
     warn_count = sum(1 for r in results if not r.get("ok"))
@@ -489,7 +538,7 @@ def main():
     if os.path.exists("channels_state.json"):
         with open("channels_state.json", "r", encoding="utf-8") as f:
             state = json.load(f)
-        updated = update_state_dict(state, results)
+        updated = update_state_dict(state, results, scanned_next_map=scanned_next_map)
         if updated > 0:
             with open("channels_state.json", "w", encoding="utf-8") as f:
                 json.dump(state, f, ensure_ascii=False, indent=2)
