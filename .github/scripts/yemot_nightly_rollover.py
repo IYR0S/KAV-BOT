@@ -421,6 +421,71 @@ def update_state_dict(state, rollover_results, scanned_next_map=None):
     return updated
 
 
+def parse_delete_ranges(spec):
+    """Parse comma-separated 'ext:start-end' numeric wav delete ranges."""
+    ranges = []
+    for raw in (spec or "").split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"Invalid delete range (missing ':'): {item}")
+        ext, span = item.rsplit(":", 1)
+        ext = ext.strip().strip("/")
+        if "-" in span:
+            s_str, e_str = span.split("-", 1)
+            start_n, end_n = int(s_str.strip()), int(e_str.strip())
+        else:
+            start_n = end_n = int(span.strip())
+        if start_n < 0 or end_n < start_n or end_n > 9999:
+            raise ValueError(f"Invalid numeric range {start_n}-{end_n} for {ext}")
+        ranges.append((ext, start_n, end_n))
+    return ranges
+
+
+def run_delete_ranges(client, ranges, ext_to_channel, ext_to_state_key, batch_size, dry_run):
+    results = []
+    for ext, start_n, end_n in ranges:
+        if ext not in ext_to_channel:
+            raise RuntimeError(f"SAFETY BLOCK: Extension {ext} is not in sync.py CHANNEL_ENTRIES")
+        ch_name = ext_to_channel[ext]
+        state_key = ext_to_state_key[ext]
+        path = f"ivr2:{ext}"
+        data = client.get_dir(path)
+        if not data:
+            print(f"  [ERR ] {ext} ({ch_name}): get_dir failed")
+            results.append({"ext": ext, "ch": ch_name, "state_key": state_key, "ok": False, "next_file_num": None})
+            continue
+        nw, ini, mf, oth = classify_files(data.get("files"))
+        before_protected = sorted(ini + mf + oth)
+        to_delete = [f"{path}/{name}" for num, name in nw if start_n <= num <= end_n]
+        print(f"  [RANGE] {ext:12s} ({ch_name:24s}): range={start_n}-{end_n}, matching={len(to_delete)}, total_before={len(nw)}")
+        if dry_run or not to_delete:
+            new_max = nw[-1][0] if nw else -1
+            results.append({"ext": ext, "ch": ch_name, "state_key": state_key, "ok": True, "next_file_num": new_max + 1})
+            continue
+        for i in range(0, len(to_delete), batch_size):
+            client.delete_numeric_wavs(to_delete[i:i + batch_size])
+        after = client.get_dir(path)
+        if not after:
+            results.append({"ext": ext, "ch": ch_name, "state_key": state_key, "ok": False, "next_file_num": None})
+            continue
+        after_nw, a_ini, a_mf, a_oth = classify_files(after.get("files"))
+        remaining_in_range = [name for num, name in after_nw if start_n <= num <= end_n]
+        protected_intact = set(before_protected).issubset(set(a_ini + a_mf + a_oth))
+        new_max = after_nw[-1][0] if after_nw else -1
+        ok = protected_intact and not remaining_in_range
+        print(
+            f"  [{'OK  ' if ok else 'WARN'}] {ext:12s} ({ch_name:24s}): deleted={len(to_delete) - len(remaining_in_range)}, "
+            f"remaining={len(after_nw)}, new_max={new_max}, next={new_max + 1} | intact={protected_intact}"
+        )
+        results.append({
+            "ext": ext, "ch": ch_name, "state_key": state_key,
+            "ok": ok, "next_file_num": new_max + 1,
+        })
+    return results
+
+
 def main():
     event_name = (os.environ.get("RUN_MODE") or os.environ.get("GITHUB_EVENT_NAME") or "").strip().lower()
     should_run, now_il = should_run_at_israel_hour(event_name, target_hour=5, max_hour=9)
@@ -438,6 +503,7 @@ def main():
     batch_size = max(1, min(50, int(os.environ.get("BATCH_SIZE") or "30")))
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
+    delete_ranges_raw = (os.environ.get("DELETE_RANGES") or "").strip()
 
     ext_to_channel, ext_to_state_key = load_extension_targets()
     target_exts = explicit_paths if explicit_paths else list(ext_to_channel.keys())
@@ -453,6 +519,26 @@ def main():
         os.environ["YEMOT_PASS"].strip(),
         use_login=(not dry_run),
     )
+
+    if delete_ranges_raw:
+        if event_name in ("schedule", "auto"):
+            raise RuntimeError("DELETE_RANGES is only allowed for manual workflow_dispatch runs.")
+        ranges = parse_delete_ranges(delete_ranges_raw)
+        print(f"Running surgical DELETE_RANGES on {len(ranges)} range(s)...")
+        range_results = run_delete_ranges(
+            client, ranges, ext_to_channel, ext_to_state_key, batch_size, dry_run
+        )
+        ok_cnt = sum(1 for r in range_results if r.get("ok"))
+        print(f"=== DELETE_RANGES COMPLETE: ok={ok_cnt}/{len(range_results)} ===")
+        if not dry_run and os.path.exists("channels_state.json"):
+            with open("channels_state.json", "r", encoding="utf-8") as f:
+                state = json.load(f)
+            updated = update_state_dict(state, range_results)
+            if updated > 0:
+                with open("channels_state.json", "w", encoding="utf-8") as f:
+                    json.dump(state, f, ensure_ascii=False, indent=2)
+                print(f"Updated next_file_num in channels_state.json for {updated} channels.")
+        return
 
     # Read-only parallel scan to find extensions exceeding threshold or renumber_threshold
     scan_rows = []

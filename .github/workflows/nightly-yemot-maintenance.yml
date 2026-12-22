@@ -31,6 +31,11 @@ on:
         required: false
         default: ''
         type: string
+      delete_ranges:
+        description: 'Optional manual numeric wav delete ranges (e.g. 2/1/0:742-753,2/1/1/1:424-434)'
+        required: false
+        default: ''
+        type: string
       dry_run:
         description: 'Read-only preview without deleting/moving files or changing state'
         required: false
@@ -66,6 +71,7 @@ jobs:
           RENUMBER_THRESHOLD: ${{ inputs.renumber_threshold || '700' }}
           BATCH_SIZE: ${{ inputs.batch_size || '30' }}
           PATHS: ${{ inputs.paths || '' }}
+          DELETE_RANGES: ${{ inputs.delete_ranges || '' }}
           DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
         run: python3 -u .github/scripts/yemot_nightly_rollover.py
 
