@@ -13,8 +13,8 @@ from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 from gtts import gTTS
 
-PHONE_NUMBER = os.environ["NAME"]
-PASSWORD = os.environ["PASS"]
+PHONE_NUMBER = os.environ.get("NAME", "")
+PASSWORD = os.environ.get("PASS", "")
 INITIAL_FETCH = 5
 SPEECH_SPEED = 1.3529
 STATE_FILE = "channels_state.json"
@@ -23,14 +23,20 @@ ACRONYMS_DB_FILE = "acronyms_db.json"
 SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
 ROLLOVER_THRESHOLD = 950
-KEEP_RECENT_FILES = 100
+KEEP_RECENT_FILES = 200
 MAX_TTS_CHARS = 2500
 MAX_TTS_RETRIES = 3
 
 ENDING_WINDOW_SIZE = 20
 ENDING_LEARN_THRESHOLD = 5
 CONSECUTIVE_INLINE_THRESHOLD = 5
-LINE_PAUSE_SECONDS = 0.35
+
+GTTS_API_MAX_CHARS = 200
+GTTS_CHUNK_MAX_CHARS = 195
+PCM_SAMPLE_RATE = 24000
+SENTENCE_PAUSE_MS = 200
+COMMA_PAUSE_MS = 100
+WORD_STITCH_MS = 0
 
 CHANNEL_ENTRIES = [
     ("N12_news_Israel", "2/1/0"),
@@ -124,9 +130,14 @@ STRIP_LINE_PATTERNS_BY_TARGET = {
 STRIP_TEXT_PATTERNS_BY_TARGET = {
     ("pushiya_com", "3/1/0"): [
         re.compile(r'פוש\s+של\s*'),
+        re.compile(r'\s*\|\s*קרא\s+עוד[.\s…]*$'),
     ],
     ("SportiyaNews", "3/2/0"): [
         re.compile(r'פוש\s+של\s*'),
+        re.compile(r'\s*\|\s*קרא\s+עוד[.\s…]*$'),
+    ],
+    ("SportiyaNews", "2/2/0"): [
+        re.compile(r'\s*\|\s*קרא\s+עוד[.\s…]*$'),
     ],
 }
 
@@ -284,6 +295,52 @@ CORE_ACRONYMS = {
     'מו"מ': "משא ומתן",
     'שת"פ': "שיתוף פעולה",
     'לו"ז': "לוח זמנים",
+    'בג"צ': "בית המשפט הגבוה לצדק",
+    'ז"ל': "זכרונו לברכה",
+    'ע"י': "על ידי",
+    'ב"ה': "בעזרת השם",
+    'בע"ה': "בעזרת השם",
+    'ק"מ': "קילומטר",
+    'ס"מ': "סנטימטר",
+    'מ"ר': "מטר רבוע",
+    'ק"ג': "קילוגרם",
+    'ש"ס': "שס",
+    'ע"מ': "על מנת",
+    'כ"כ': "כל כך",
+    'ב"ב': "בני ברק",
+    'אחה"צ': "אחרי הצהריים",
+    'לפנה"צ': "לפני הצהריים",
+    'מוצ"ש': "מוצאי שבת",
+    'מוצש"ק': "מוצאי שבת",
+    'ת"ז': "תעודת זהות",
+    'ד"ש': "דרישת שלום",
+    'ר"מ': "ראש ממשלה",
+    'רה"ע': "ראש העיר",
+    'מזכ"ל': "מזכיר כללי",
+    'סא"ל': "סגן אלוף",
+    'אל"ם': "אלוף משנה",
+    'אל"מ': "אלוף משנה",
+    'תא"ל': "תת אלוף",
+    'רס"ן': "רב סרן",
+    'רס"ר': "רב סמל ראשון",
+    'שב"ס': "שירות בתי הסוהר",
+    'רש"פ': "הרשות הפלסטינית",
+    'מו"ל': "מוציא לאור",
+    'בינ"ל': "בינלאומי",
+    'חו"ל': "חוץ לארץ",
+    'ביה"ח': "בית החולים",
+    'ביה"ס': "בית הספר",
+    'ביהמ"ש': "בית המשפט",
+    'נק\'': "נקודות",
+    'רב\'': "ריבאונדים",
+    'ריב\'': "ריבאונדים",
+    'אס\'': "אסיסטים",
+    'חט\'': "חטיפות",
+    'חס\'': "חסימות",
+    'דק\'': "דקות",
+    'שנ\'': "שניות",
+    'איב\'': "איבודים",
+    'עב\'': "עבירות",
     'דצמ\'': "דצמבר",
     'ינו\'': "ינואר",
     'פבר\'': "פברואר",
@@ -322,6 +379,17 @@ HEBREW_MONTHS_ORDINAL = {
 }
 
 HEBREW_PREFIXES = ["ול", "וה", "וב", "ומ", "וש", "וכ", "מה", "שה", "כש", "לה", "בה", "ב", "ל", "ה", "מ", "ש", "כ", "ו"]
+
+DANGLING_HEBREW_WORDS = {
+    "של", "את", "על", "עם", "אל", "מן", "עד", "בין", "לפני", "אחרי",
+    "תחת", "נגד", "בעד", "כדי", "לשם", "כי", "ש", "אשר", "אבל", "אך",
+    "או", "גם", "רק", "לא", "אין", "יש", "כל", "מול", "לעבר", "בתוך",
+    "לקראת", "במהלך", "בעקבות", "למרות", "בזמן", "כאשר", "מפני", "בגלל",
+    "עקב", "לפי", "עבור", "אצל", "כמו", "הוא", "היא", "הם", "הן", "זה",
+    "זו", "זאת", "אלה", "היה", "הייתה", "היו", "יהיה", "תהיה", "יהיו",
+    "שבו", "שבה", "שבהם", "בו", "בה", "בהם", "לו", "לה", "להם",
+    "בני", "חברי", "יושב", "ראש", "שר", "נשיא", "מפקד", "דובר",
+}
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Mozilla/5.0"})
@@ -481,7 +549,7 @@ def save_state(state):
 
 def strip_emojis_and_symbols(text):
     text = BIDI_CONTROL_PATTERN.sub("", text)
-    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,?!:;"\'״׳()\-–—|•%/\n]', ' ', text)
+    text = re.sub(r'[^\u0590-\u05FFa-zA-Z0-9\s.,?!:;"\'״׳“”„‟«»‘’′″()\-–—־|•·%/$₪€\n]', ' ', text)
     return text
 
 
@@ -489,7 +557,7 @@ def normalize_for_compare(text):
     text = LINK_PATTERN.sub(" ", text)
     text = TAG_PATTERN.sub(" ", text)
     text = strip_emojis_and_symbols(text)
-    text = re.sub(r'[.,?!:;"\'״׳()\-–—|•%/]', ' ', text)
+    text = re.sub(r'[.,?!:;"\'״׳“”„‟«»‘’′″()\-–—־|•·%/$₪€]', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip().lower()
     return text
 
@@ -531,6 +599,15 @@ def should_drop_post_for_target(raw_text, channel_name, extension):
     return any(pat.search(clean_raw) for pat in patterns)
 
 
+def _has_bullet_or_emoji_prefix(orig_line):
+    if not orig_line:
+        return False
+    first = orig_line[0]
+    if first in "•·▪▸►▶●○◆◇★☆-–—־*":
+        return True
+    return bool(re.match(r'^[^\u05D0-\u05EAa-zA-Z0-9"\'״׳“”„«»‘’()\[\]\s]', orig_line))
+
+
 def extract_clean_lines_from_html(msg_text_div, channel_name=None, extension=None):
     soup_copy = BeautifulSoup(str(msg_text_div), "html.parser")
     for br in soup_copy.find_all("br"):
@@ -550,18 +627,30 @@ def extract_clean_lines_from_html(msg_text_div, channel_name=None, extension=Non
             anchor_texts_with_href.add(a_txt)
 
     processed_lines = []
+    line_meta = []
+    saw_blank_since_last = False
+
     for line in raw_lines:
         orig_line = BIDI_CONTROL_PATTERN.sub("", line).strip()
         if not orig_line:
+            saw_blank_since_last = True
             continue
 
         if any(pat.search(orig_line) for pat in target_strip_patterns):
+            saw_blank_since_last = True
             continue
 
         for pat in target_strip_text_patterns:
             orig_line = pat.sub("", orig_line).strip()
         if not orig_line:
             continue
+
+        # Drop lines consisting exclusively of hashtags/mentions before stripping '#'
+        if not TAG_PATTERN.sub("", orig_line).strip(" .,?!:;|-–—•·"):
+            saw_blank_since_last = True
+            continue
+
+        bullet_prefix = _has_bullet_or_emoji_prefix(orig_line)
 
         line_has_link = bool(LINK_PATTERN.search(orig_line))
         working = LINK_PATTERN.sub(" ", orig_line)
@@ -582,11 +671,17 @@ def extract_clean_lines_from_html(msg_text_div, channel_name=None, extension=Non
 
         if working:
             processed_lines.append(working)
+            line_meta.append({
+                "blank_before": saw_blank_since_last,
+                "bullet_prefix": bullet_prefix,
+            })
+            saw_blank_since_last = False
 
     while processed_lines:
-        last_no_tags = TAG_PATTERN.sub("", processed_lines[-1]).strip(" .,?!:;|-–—•")
+        last_no_tags = TAG_PATTERN.sub("", processed_lines[-1]).strip(" .,?!:;|-–—•·")
         if not last_no_tags:
             processed_lines.pop()
+            line_meta.pop()
         else:
             processed_lines[-1] = re.sub(r'(?:\s*(?:@\w+|#[\w\u0590-\u05FF]+))+\s*$', '', processed_lines[-1]).strip()
             break
@@ -598,12 +693,13 @@ def extract_clean_lines_from_html(msg_text_div, channel_name=None, extension=Non
             sig_norm = normalize_for_compare(sig)
             if last_norm == sig_norm or (last_norm.endswith(sig_norm) and count_real_words(last_norm) <= count_real_words(sig_norm) + 1):
                 processed_lines.pop()
+                line_meta.pop()
                 removed_sig = True
                 break
         if not removed_sig:
             break
 
-    return raw_full_text, processed_lines
+    return raw_full_text, processed_lines, line_meta
 
 
 def is_valid_learnable_ending(norm_text):
@@ -779,11 +875,18 @@ def normalize_numbers_and_dates(text):
         text,
     )
 
-    text = re.sub(r'\b(1)[-–—]([78]00)[-–—](\d{3})[-–—](\d{3})\b', r'\1 \2 \3 \4', text)
-    text = re.sub(r'\b(0\d{1,2})[-–—](\d{7})\b', r'\1 \2', text)
-    text = re.sub(r'\b(0\d{1,2})[-–—](\d{3})[-–—](\d{4})\b', r'\1 \2 \3', text)
+    text = re.sub(r'\b(1)[-–—־]([78]00)[-–—־](\d{3})[-–—־](\d{3})\b', r'\1 \2 \3 \4', text)
+    text = re.sub(r'\b(0\d{1,2})[-–—־](\d{7})\b', r'\1 \2', text)
+    text = re.sub(r'\b(0\d{1,2})[-–—־](\d{3})[-–—־](\d{4})\b', r'\1 \2 \3', text)
 
-    text = re.sub(r'(?<=\d)\s*[-–—]\s*(?=\d)', ', ', text)
+    # Time ranges like 09:45-15:00 read naturally as "עד"
+    text = re.sub(r'(\b\d{1,2}:\d{2})\s*[-–—־]\s*(\d{1,2}:\d{2}\b)', r'\1 עד \2', text)
+
+    # Model/version tags like Qwen3.5-9B should not get a comma or spoken dash
+    text = re.sub(r'(?<=\d)\s*[-–—־]\s*(?=\d+[A-Za-z])', ' ', text)
+
+    # Numeric scores/ranges like 126 - 88 or 108–70
+    text = re.sub(r'(?<=\d)\s*[-–—־]\s*(?=\d)', ', ', text)
 
     def _replace_score_colon(match):
         left, right = int(match.group(1)), int(match.group(2))
@@ -796,42 +899,282 @@ def normalize_numbers_and_dates(text):
     return text
 
 
-def format_line_for_tts(line):
-    text = line.strip()
+def sanitize_text_for_tts(text):
+    """Strip all symbols/quotes/dashes/brackets so gTTS never speaks symbol names
+    and only pauses at commas or periods."""
     if not text:
         return ""
+
+    text = BIDI_CONTROL_PATTERN.sub("", text).strip()
+    if not text:
+        return ""
+
     text = normalize_numbers_and_dates(text)
-    text = re.sub(r'(?<=[^\d\s])\s*/\s*(?=[^\d\s])', ', ', text)
-    text = re.sub(r'\s*[|•]\s*', ', ', text)
-    text = re.sub(r'\s+[–—-]\s+', ', ', text)
-    text = re.sub(r'(?<!\d):(?=\S)', ': ', text)
-    text = re.sub(r'([.,?!])(?=[^\s0-9])', r'\1 ', text)
+
+    # Protect valid clock times (HH:MM) before stripping colons
+    clock_times = []
+
+    def _hold_clock(match):
+        idx = len(clock_times)
+        clock_times.append(match.group(0))
+        return f"\x01T{idx}\x01"
+
+    text = re.sub(r'(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)', _hold_clock, text)
+
+    # Strip all double quotes and paired double single-quotes (prevents spoken quotes & pauses)
+    text = re.sub(r"''|׳׳|‘‘|’’", "", text)
+    text = re.sub(r'["״“”„‟«»″]', "", text)
+
+    # Normalize single quote variants and keep ONLY valid Hebrew consonant geresh or English contractions
+    text = re.sub(r"[׳‘’′]", "'", text)
+    text = re.sub(r"(?<![\u05D0-\u05EAa-zA-Z])'+", "", text)
+    text = re.sub(r"([גזצץדת])'(?=[\u05D0-\u05EA])", "\\1\x02", text)
+    text = re.sub(r"([גזצץ])'(?=[\s.,?!:;|]|$)", "\\1\x02", text)
+    text = re.sub(r"(?<=[A-Za-z])'(?=[A-Za-z])", "\x02", text)
+    text = text.replace("'", "")
+    text = text.replace("\x02", "'")
+
+    # Strip leading bullet dashes/symbols
+    text = re.sub(r'^[\s\-–—־‒―•·*|]+', '', text)
+
+    # Clean Hebrew prefixes joined with a dash before numbers or Hebrew words (no spoken "מקף" or "מינוס")
+    text = re.sub(r'(?<![\u05D0-\u05EA])מה[-–—־](?=\d)', 'מ', text)
+    text = re.sub(r'(?<![\u05D0-\u05EA])([בכלמושה]|[מולש][כה])[-–—־](?=\d)', r'\1', text)
+    text = re.sub(r'(?<![\u05D0-\u05EA])([בכלמושה]|[מולש][כה])[-–—־](?=[\u05D0-\u05EA])', r'\1', text)
+
+    # Repeated dashes (-- / ---) are decorative dividers, not clause pauses
+    text = re.sub(r'[-–—־‒―]{2,}', ' ', text)
+    # Single spaced dash acts as a clause comma; all other dashes become spaces (e.g., GPT-6.3 -> GPT 6.3, תל-אביב -> תל אביב)
+    text = re.sub(r'\s+[-–—־‒―]\s+', ', ', text)
+    text = re.sub(r'[-–—־‒―]+', ' ', text)
+
+    # Remove parentheses and brackets completely (prevents artificial mid-sentence pauses)
+    text = re.sub(r'[()\[\]{}]', ' ', text)
+
+    # Convert visual separators (pipes, bullets, middle dots, semicolons, non-clock colons) to commas
+    text = re.sub(r'\s*[|•·;:]+\s*', ', ', text)
+
+    # Replace any remaining slashes with spaces so gTTS never says "קו נטוי"
+    text = re.sub(r'\s*/\s*', ' ', text)
+
+    # Collapse ellipses and repeated punctuation
+    text = re.sub(r'\.{2,}|…', '.', text)
+    text = re.sub(r'[!?]+', lambda m: '?' if '?' in m.group(0) else '!', text)
+
+    # Keep % only immediately after a digit; keep currency only when adjacent to a digit (allowing one space, e.g. 12,000 ₪ or $500)
+    text = re.sub(r'(?<!\d)%', ' ', text)
+    text = re.sub(
+        r'[$₪€]',
+        lambda m: m.group(0) if (
+            text[max(0, m.start() - 2):m.start()].rstrip().endswith(tuple("0123456789"))
+            or text[m.end():m.end() + 2].lstrip().startswith(tuple("0123456789"))
+        ) else ' ',
+        text,
+    )
+
+    # Final strict whitelist: only Hebrew letters, ASCII letters, digits, spaces, commas, periods, ?!, protected tokens, %, currency, and valid '
+    text = re.sub(r"[^\u05D0-\u05EAa-zA-Z0-9\s.,?!'%$₪€\x01]", ' ', text)
+
+    # Restore clock times
+    for idx, val in enumerate(clock_times):
+        text = text.replace(f"\x01T{idx}\x01", val)
+
+    # Punctuation hygiene: no space before punctuation, collapse duplicates, space after punctuation before letters
+    text = re.sub(r'\s+([,.?!])', r'\1', text)
+    text = re.sub(r'[,.?!]*([.?!])[,.?!]*', r'\1', text)
+    text = re.sub(r',{2,}', ',', text)
+    text = re.sub(r'^[,.?!\s]+', '', text)
+    text = re.sub(r'([,.?!])(?=[^\s0-9])', r'\1 ', text)
     text = re.sub(r'\s+', ' ', text).strip()
-    if text and text[-1] not in ".?!:,;…״”":
-        text += "."
     return text
 
 
-def tokenize_for_speech(text):
-    limit = gTTS.GOOGLE_TTS_MAX_CHARS
+def format_line_for_tts(line):
+    return sanitize_text_for_tts(line)
+
+
+def _ends_with_dangling_word(text):
+    words = re.findall(r'[\u05D0-\u05EA]+', text)
+    if not words:
+        return False
+    return words[-1] in DANGLING_HEBREW_WORDS
+
+
+def merge_lines_to_prose(lines, line_meta=None):
+    """Combine cleaned lines into one smooth prose stream so mid-sentence line wraps
+    never introduce artificial pauses, while preserving real paragraph/bullet boundaries."""
+    cleaned_items = []
+    for idx, raw_ln in enumerate(lines):
+        if not raw_ln or not raw_ln.strip():
+            continue
+        meta = line_meta[idx] if (line_meta and idx < len(line_meta)) else {}
+        orig_stripped = raw_ln.strip()
+        ended_with_colon = orig_stripped.endswith(":")
+        clean = sanitize_text_for_tts(orig_stripped)
+        if not clean or count_real_words(clean) == 0:
+            continue
+        cleaned_items.append({
+            "text": clean,
+            "blank_before": bool(meta.get("blank_before", False)),
+            "bullet_prefix": bool(meta.get("bullet_prefix", False)),
+            "ended_with_colon": ended_with_colon,
+        })
+
+    if not cleaned_items:
+        return ""
+
     parts = []
+    for i, item in enumerate(cleaned_items):
+        cur = item["text"]
+        if i == len(cleaned_items) - 1:
+            if cur[-1] not in ".?!":
+                cur = cur.rstrip(",") + "."
+            parts.append(cur)
+            break
+
+        nxt = cleaned_items[i + 1]
+        if cur[-1] in ".?!,":
+            parts.append(cur)
+        elif item["ended_with_colon"]:
+            parts.append(cur + ",")
+        elif _ends_with_dangling_word(cur):
+            # Clearly mid-sentence wrap: join with space only, zero pause
+            parts.append(cur)
+        elif nxt["blank_before"] or nxt["bullet_prefix"]:
+            # Explicit paragraph break or new bullet/stat item
+            parts.append(cur + ".")
+        elif count_real_words(cur) <= 4:
+            # Short standalone headline / byline before body
+            parts.append(cur + ".")
+        else:
+            # Single newline between two prose lines without terminal punctuation -> continue smoothly
+            parts.append(cur)
+
+    prose = " ".join(parts)
+    prose = re.sub(r'\s+([,.?!])', r'\1', prose)
+    prose = re.sub(r'[,.?!]*([.?!])[,.?!]*', r'\1', prose)
+    prose = re.sub(r',{2,}', ',', prose)
+    prose = re.sub(r'\s+', ' ', prose).strip()
+    if prose and prose[-1] not in ".?!":
+        prose = prose.rstrip(",") + "."
+    return prose
+
+
+def _truncate_prose(prose, max_chars=MAX_TTS_CHARS):
+    if len(prose) <= max_chars:
+        return prose
+    window = prose[:max_chars]
+    for pattern in (r'[.!?](?=\s|$)', r',(?=\s)'):
+        matches = list(re.finditer(pattern, window))
+        if matches and matches[-1].end() >= max_chars // 2:
+            cut_text = window[:matches[-1].end()].rstrip(", ")
+            return cut_text if cut_text[-1] in ".?!" else cut_text + "."
+    cut_text = window.rsplit(" ", 1)[0].rstrip(", ")
+    return (cut_text + ".") if cut_text else prose[:max_chars]
+
+
+def split_prose_for_tts(text, limit=GTTS_CHUNK_MAX_CHARS):
+    """Split prose into chunks <= limit (safe under Google TTS's true 200-char single-request cap),
+    preferring sentence boundaries, then commas, and only splitting on spaces if a single
+    unpunctuated clause exceeds limit. Returns list of (chunk_text, boundary_kind)."""
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [(text, "end")]
+
+    chunks = []
     while len(text) > limit:
         window = text[:limit + 1]
         cut = 0
-        for marks in (r'[.!?…]', r'[,;:،؛—–]'):
-            boundaries = list(re.finditer(marks + r'["”»)]*(?=\s)', window))
-            if boundaries:
-                cut = boundaries[-1].end()
-                break
-        if not cut:
-            cut = window.rfind(" ")
-            if cut <= 0:
-                cut = limit
-        parts.append(text[:cut].rstrip())
+        boundary_kind = "word"
+
+        # 1. Prefer sentence boundary (. ! ?) followed by whitespace (never splits decimals like 3.5)
+        sent_matches = [m for m in re.finditer(r'[.!?](?=\s)', window) if m.end() <= limit]
+        if sent_matches:
+            cut = sent_matches[-1].end()
+            boundary_kind = "sentence"
+        else:
+            # 2. Next prefer comma boundary followed by whitespace (never splits 12,000)
+            comma_matches = [m for m in re.finditer(r',(?=\s)', window) if m.end() <= limit]
+            if comma_matches:
+                cut = comma_matches[-1].end()
+                boundary_kind = "comma"
+            else:
+                # 3. Rare fallback: single unpunctuated clause > 195 chars -> cut at space & zero-gap stitch
+                cut = window.rfind(" ", 0, limit + 1)
+                if cut <= 0:
+                    cut = limit
+                boundary_kind = "word"
+
+        part = text[:cut].strip()
         text = text[cut:].lstrip()
-    if text:
-        parts.append(text)
-    return parts
+        if part and count_real_words(part) > 0:
+            chunks.append((part, boundary_kind))
+
+    if text and count_real_words(text) > 0:
+        chunks.append((text, "end"))
+    elif chunks:
+        last_text, _ = chunks[-1]
+        chunks[-1] = (last_text, "end")
+
+    return chunks
+
+
+def tokenize_for_speech(text):
+    return [chunk for chunk, _ in split_prose_for_tts(text)]
+
+
+def decode_mp3_to_pcm24k(mp3_path):
+    res = subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", mp3_path,
+            "-ar", str(PCM_SAMPLE_RATE), "-ac", "1", "-f", "s16le", "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    samples = array("h")
+    samples.frombytes(res.stdout)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples
+
+
+def trim_pcm_edges(samples, sr=PCM_SAMPLE_RATE, threshold=180, keep_head_ms=18, keep_tail_ms=22):
+    """Trim pure MP3 encoder/TTS leading and trailing silence while preserving quiet consonants."""
+    n = len(samples)
+    if n == 0:
+        return samples
+
+    win = max(1, int(sr * 0.005))  # 5ms energy window
+    start = 0
+    for i in range(0, n, win):
+        seg = samples[i:i + win]
+        if max(abs(x) for x in seg) >= threshold:
+            start = max(0, i - int(sr * keep_head_ms / 1000))
+            break
+
+    end = n
+    for i in range(n, 0, -win):
+        seg = samples[max(0, i - win):i]
+        if max(abs(x) for x in seg) >= threshold:
+            end = min(n, i + int(sr * keep_tail_ms / 1000))
+            break
+
+    if end <= start:
+        return samples
+
+    trimmed = array("h", samples[start:end])
+    fade = min(int(sr * 0.004), len(trimmed) // 4)
+    if fade > 1:
+        for k in range(fade):
+            gain = k / fade
+            trimmed[k] = round(trimmed[k] * gain)
+            trimmed[-1 - k] = round(trimmed[-1 - k] * gain)
+    return trimmed
 
 
 def soften_phone_audio(output_file):
@@ -856,73 +1199,69 @@ def soften_phone_audio(output_file):
         result.writeframes(samples.tobytes())
 
 
-def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
-    if os.path.exists(silence_path):
-        return
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-f", "lavfi",
-            "-i", "anullsrc=r=24000:cl=mono",
-            "-t", str(duration),
-            "-q:a", "9", "-acodec", "libmp3lame",
-            silence_path,
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
-def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
-    formatted_lines = [format_line_for_tts(ln) for ln in lines if ln.strip()]
-    formatted_lines = [ln for ln in formatted_lines if ln]
-    if not formatted_lines:
+def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=None):
+    prose = merge_lines_to_prose(lines, line_meta=line_meta)
+    if not prose or count_real_words(prose) == 0:
         return False
 
-    bounded_lines = []
-    total_chars = 0
-    for ln in formatted_lines:
-        if total_chars + len(ln) > MAX_TTS_CHARS:
-            remaining = MAX_TTS_CHARS - total_chars
-            if remaining > 40:
-                bounded_lines.append(ln[:remaining].rsplit(" ", 1)[0] + ".")
-            break
-        bounded_lines.append(ln)
-        total_chars += len(ln)
-
-    if not bounded_lines:
+    prose = _truncate_prose(prose, max_chars=MAX_TTS_CHARS)
+    chunks = split_prose_for_tts(prose, limit=GTTS_CHUNK_MAX_CHARS)
+    if not chunks:
         return False
 
     temp_files = []
-    concat_entries = []
-    silence_file = "temp_line_silence.mp3"
-    ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
+    combined_pcm = array("h")
 
     try:
-        for line_i, line_text in enumerate(bounded_lines):
-            seg_file = f"temp_seg_{os.getpid()}_{line_i}.mp3"
+        for chunk_i, (chunk_text, boundary_kind) in enumerate(chunks):
+            seg_file = f"temp_seg_{os.getpid()}_{chunk_i}.mp3"
+            temp_files.append(seg_file)
             print(
-                f"  TTS line {line_i + 1}/{len(bounded_lines)} ({len(line_text)} chars)",
+                f"  TTS chunk {chunk_i + 1}/{len(chunks)} ({len(chunk_text)} chars, next={boundary_kind})",
                 flush=True,
             )
-            tts = gTTS(text=line_text, lang="iw", tokenizer_func=tokenize_for_speech)
+            tts = gTTS(
+                text=chunk_text,
+                lang="iw",
+                tokenizer_func=lambda s: [s],
+                pre_processor_funcs=[],
+            )
+            tts.GOOGLE_TTS_MAX_CHARS = GTTS_API_MAX_CHARS
             tts.save(seg_file)
             if not os.path.isfile(seg_file) or os.path.getsize(seg_file) < 128:
-                raise RuntimeError(f"Google TTS returned an empty segment for line {line_i + 1}")
-            temp_files.append(seg_file)
-            concat_entries.append(seg_file)
+                raise RuntimeError(f"Google TTS returned an empty segment for chunk {chunk_i + 1}")
 
-            if line_i < len(bounded_lines) - 1:
-                concat_entries.append(silence_file)
+            raw_pcm = decode_mp3_to_pcm24k(seg_file)
+            if boundary_kind == "word":
+                trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=14, keep_tail_ms=14)
+            else:
+                trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=18, keep_tail_ms=22)
+            combined_pcm.extend(trimmed_pcm)
 
-        list_file = f"temp_concat_{os.getpid()}.txt"
-        temp_files.append(list_file)
-        with open(list_file, "w", encoding="utf-8") as f:
-            for entry in concat_entries:
-                abs_path = os.path.abspath(entry).replace("'", "'\\''")
-                f.write(f"file '{abs_path}'\n")
+            if chunk_i < len(chunks) - 1:
+                if boundary_kind == "sentence":
+                    pause_ms = SENTENCE_PAUSE_MS
+                elif boundary_kind == "comma":
+                    pause_ms = COMMA_PAUSE_MS
+                else:
+                    pause_ms = WORD_STITCH_MS
+                if pause_ms > 0:
+                    combined_pcm.extend([0] * int(PCM_SAMPLE_RATE * pause_ms / 1000))
 
-        print("  Joining speech and converting once to phone WAV...", flush=True)
+        if len(combined_pcm) < int(PCM_SAMPLE_RATE * 0.1):
+            raise RuntimeError("Combined PCM audio is unexpectedly short")
+
+        raw_wav = f"temp_joined_{os.getpid()}.wav"
+        temp_files.append(raw_wav)
+        if sys.byteorder != "little":
+            combined_pcm.byteswap()
+        with wave.open(raw_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(PCM_SAMPLE_RATE)
+            wf.writeframes(combined_pcm.tobytes())
+
+        print("  Converting joined speech to phone WAV...", flush=True)
         audio_filter = (
             "afade=t=in:st=0:d=0.005,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
             "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,"
@@ -934,7 +1273,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
         subprocess.run(
             [
                 "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "concat", "-safe", "0", "-i", list_file,
+                "-i", raw_wav,
                 "-filter:a", audio_filter,
                 "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
             ],
@@ -956,7 +1295,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED):
 
         soften_phone_audio(output_file)
         print(
-            f"  Audio ready: {len(bounded_lines)} lines, {os.path.getsize(output_file)} bytes",
+            f"  Audio ready: {len(chunks)} chunks, {len(prose)} chars, {os.path.getsize(output_file)} bytes",
             flush=True,
         )
         return os.path.exists(output_file) and os.path.getsize(output_file) > 0
@@ -1178,7 +1517,7 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                 state_changed = True
                 continue
 
-            raw_full_text, lines = extract_clean_lines_from_html(
+            raw_full_text, lines, line_meta = extract_clean_lines_from_html(
                 text_div,
                 channel_name=channel_name,
                 extension=extension,
@@ -1206,6 +1545,7 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                 continue
 
             lines = apply_and_update_ending_learning(lines, ch_state, target_label)
+            line_meta = line_meta[:len(lines)]
             state_changed = True
 
             if not lines or count_real_words(" ".join(lines)) < 2:
@@ -1230,7 +1570,12 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
 
             local_audio = f"temp_{state_key}_{post_id}.wav"
             try:
-                ok_audio = generate_structured_audio(expanded_lines, local_audio, speed=SPEECH_SPEED)
+                ok_audio = generate_structured_audio(
+                    expanded_lines,
+                    local_audio,
+                    speed=SPEECH_SPEED,
+                    line_meta=line_meta,
+                )
                 if not ok_audio:
                     raise RuntimeError("Empty audio output")
             except Exception as e:
@@ -1282,6 +1627,9 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
 
 
 def main():
+    if not PHONE_NUMBER or not PASSWORD:
+        raise RuntimeError("Missing required NAME/PASS environment variables")
+
     if should_skip_for_shabbat():
         print("Shabbat interval active. Skipping run.")
         return
@@ -1300,12 +1648,6 @@ def main():
         changed = sync_channel(channel, ext, state_key, state, acronyms_db)
         if changed:
             save_state(state)
-
-    if os.path.exists("temp_line_silence.mp3"):
-        try:
-            os.remove("temp_line_silence.mp3")
-        except Exception:
-            pass
 
 
 if __name__ == "__main__":

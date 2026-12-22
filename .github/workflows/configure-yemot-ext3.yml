@@ -17,9 +17,9 @@ on:
         default: '3,3/1,3/2'
         type: string
       playfile_exts:
-        description: 'Comma-separated playfile extension paths (required type=playfile, say_details_message=no)'
+        description: 'Comma-separated playfile extension paths (full standard playfile + key settings)'
         required: false
-        default: '3/1/0,3/2/0'
+        default: '3/1/0,3/2/0,2/2/0'
         type: string
 
 permissions:
@@ -56,14 +56,26 @@ jobs:
           token = f"{os.environ['YEMOT_NAME'].strip()}:{os.environ['YEMOT_PASS'].strip()}"
           mode = os.environ.get("MODE", "inspect").strip()
           menu_exts = [p.strip().strip("/") for p in os.environ.get("MENU_EXTS", "3,3/1,3/2").split(",") if p.strip()]
-          playfile_exts = [p.strip().strip("/") for p in os.environ.get("PLAYFILE_EXTS", "3/1/0,3/2/0").split(",") if p.strip()]
+          playfile_exts = [p.strip().strip("/") for p in os.environ.get("PLAYFILE_EXTS", "3/1/0,3/2/0,2/2/0").split(",") if p.strip()]
           sess = requests.Session()
+
+          PLAYFILE_REQUIRED = {
+              "type": "playfile",
+              "say_details_message": "no",
+              "playfile_beep": "no",
+              "playfile_save_location": "yes",
+              "playfile_seek_time": "10",
+              "control_play0": "root",
+              "control_play*": "exit",
+              "menu_key_0": "goto=ivr2:",
+              "menu_key_star": "goto=..",
+          }
 
           TARGETS = [("", {"type": "menu"}, "root (only if missing type=menu)")]
           for p in menu_exts:
               TARGETS.append((p, {"type": "menu"}, "menu"))
           for p in playfile_exts:
-              TARGETS.append((p, {"type": "playfile", "say_details_message": "no"}, "playfile"))
+              TARGETS.append((p, dict(PLAYFILE_REQUIRED), "playfile"))
 
           REFERENCES = ["3/1/1", "3/2/1", "2/1/0"]
           PROTECTED_TYPES = {"routing", "routing_ip", "api", "voicemail_email"}
@@ -164,6 +176,16 @@ jobs:
               return new_text, changed
 
           print(f"=== MODE: {mode} | menu_exts={menu_exts} | playfile_exts={playfile_exts} ===")
+          try:
+              ivr_res = yemot_post("GetTextFile", {"token": token, "what": "ivr2:ivr.ini"})
+              print("\n--- Global ivr2:ivr.ini (read-only) ---")
+              if ivr_res.get("responseStatus") == "OK":
+                  for ln in str(ivr_res.get("contents", "")).splitlines():
+                      print(f"  {ln}")
+              else:
+                  print(f"  <not present or error>: {json.dumps(ivr_res, ensure_ascii=False)}")
+          except Exception as e:
+              print(f"  ivr.ini read error: {e}")
           print("\n--- Checking Target Extensions ---")
           target_states = []
           for ext, req, role in TARGETS:

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Nightly Yemot rollover maintenance script for IYR0S/KAV-BOT.
 
-Runs at 05:00 Israel time (Asia/Jerusalem) via GitHub Actions schedule or on-demand.
-For every Telegram bot extension in sync.py that has reached >= THRESHOLD (default 400):
-  1. Keeps the newest KEEP_RECENT (default 100) numeric *.wav recordings.
+Runs daily at 05:00 Israel time (Asia/Jerusalem) via sync.yml / GitHub Actions schedule or on-demand.
+For every Telegram bot extension in sync.py with > THRESHOLD recordings (default 200):
+  1. Keeps the newest KEEP_RECENT (default 200) numeric *.wav recordings.
   2. Deletes ONLY older pure-numeric *.wav files in safe batches (default 30).
   3. Renumbers the kept newest files chronologically starting from 000.wav .. {N-1:03d}.wav.
   4. Sets next_file_num in channels_state.json to verified (new_max + 1), WITHOUT touching
@@ -13,6 +13,7 @@ STRICT SAFETY RULES:
   - ONLY pure numeric ^\\d+\\.wav$ files may ever be deleted or moved.
   - NEVER touches *.ini, M* (e.g. M1000.wav), LogRouting.ymgr, or any other system file.
   - NEVER deletes a kept recent file if FileAction(move) fails.
+  - NEVER moves a file onto an occupied slot if an earlier move failed.
 """
 import ast
 import concurrent.futures
@@ -28,17 +29,51 @@ import requests
 API = "https://www.call2all.co.il/ym/api"
 ISRAEL_TZ = ZoneInfo("Asia/Jerusalem")
 PURE_NUMERIC_WAV_RE = re.compile(r"^(\d+)\.wav$", re.IGNORECASE)
+NIGHTLY_STATE_FILE = "last_nightly_run.txt"
 
 
-def should_run_at_israel_hour(event_name, now_utc=None, target_hour=5):
-    """Ensure scheduled dual-cron ('0 2,3 * * *') executes only at 05:00 Asia/Jerusalem."""
+def read_last_nightly_date(state_file=NIGHTLY_STATE_FILE):
+    if not os.path.exists(state_file):
+        return ""
+    try:
+        with open(state_file, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def write_last_nightly_date(date_str, state_file=NIGHTLY_STATE_FILE):
+    with open(state_file, "w", encoding="utf-8") as f:
+        f.write(f"{date_str}\n")
+
+
+def should_run_at_israel_hour(event_name, now_utc=None, target_hour=5, max_hour=9, state_file=NIGHTLY_STATE_FILE):
+    """Ensure scheduled/auto runs execute once per Israel calendar day in the 05:00-09:59 IL window,
+    running right at 05:00 via sync.yml and remaining resilient even if GitHub cron is delayed."""
     current_utc = now_utc or datetime.now(timezone.utc)
     if current_utc.tzinfo is None:
         current_utc = current_utc.replace(tzinfo=timezone.utc)
     now_il = current_utc.astimezone(ISRAEL_TZ)
-    if event_name == "schedule" and now_il.hour != target_hour:
-        return False, now_il
+    if event_name in ("schedule", "auto"):
+        today_str = now_il.strftime("%Y-%m-%d")
+        if not (target_hour <= now_il.hour <= max_hour):
+            return False, now_il
+        if read_last_nightly_date(state_file) == today_str:
+            return False, now_il
     return True, now_il
+
+
+def extension_qualifies(nw, threshold, keep_recent):
+    """Return True when an extension exceeds the message cap or needs renumbering below threshold."""
+    if not nw:
+        return False
+    cnt = len(nw)
+    max_n = nw[-1][0]
+    if threshold <= keep_recent:
+        # e.g. threshold=200, keep_recent=200: 000..199 (cnt=200, max=199) does NOT trigger;
+        # 201+ files (cnt>200) or numbering >=200 triggers cleanup/renumbering down to 000..199.
+        return (cnt > threshold) or (max_n >= threshold)
+    return (cnt >= threshold) or (max_n >= threshold)
 
 
 def load_extension_targets(sync_path="sync.py"):
@@ -236,7 +271,7 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
 
     nw, ini, mf, oth = classify_files(data.get("files"))
     before_protected = sorted(ini + mf + oth)
-    qualifies = (len(nw) >= threshold) or (bool(nw) and nw[-1][0] >= threshold)
+    qualifies = extension_qualifies(nw, threshold, keep_recent)
     if not qualifies:
         return {
             "ext": ext, "ch": ch_name, "state_key": effective_key, "ok": True, "skipped": True,
@@ -288,15 +323,28 @@ def rollover_single_extension(client, ext, ch_name, threshold, keep_recent, batc
         move_failed = True
     else:
         # Step 3: Renumber kept files chronologically ascending 000.wav .. {k-1:03d}.wav
-        for new_slot, (_, old_name) in enumerate(kept_remaining):
+        # Track occupied slots so an earlier failed move can NEVER cause a later move to overwrite it.
+        occupied_slots = {num for num, _ in kept_remaining}
+        for new_slot, (old_num, old_name) in enumerate(kept_remaining):
             src = f"{path}/{old_name}"
             dst_name = f"{new_slot:03d}.wav"
             dst = f"{path}/{dst_name}"
-            if old_name != dst_name:
-                ok_mv, _ = client.move_numeric_wav(src, dst)
-                if not ok_mv:
-                    # NEVER delete src when move fails!
-                    move_failed = True
+            if old_name == dst_name:
+                continue
+            if new_slot in occupied_slots:
+                print(
+                    f"  [WARN] {ext} ({ch_name}): target slot {dst_name} still occupied; "
+                    f"refusing overwrite for {old_name}."
+                )
+                move_failed = True
+                continue
+            ok_mv, _ = client.move_numeric_wav(src, dst)
+            if ok_mv:
+                occupied_slots.discard(old_num)
+                occupied_slots.add(new_slot)
+            else:
+                # NEVER delete src when move fails!
+                move_failed = True
 
     # Step 4: Final directory verification
     after_mv = client.get_dir(path)
@@ -347,13 +395,17 @@ def update_state_dict(state, rollover_results):
 
 def main():
     event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
-    should_run, now_il = should_run_at_israel_hour(event_name, target_hour=5)
+    should_run, now_il = should_run_at_israel_hour(event_name, target_hour=5, max_hour=9)
     if not should_run:
-        print(f"Israel time is {now_il.strftime('%Y-%m-%d %H:%M %Z')} (not 05:xx). Skipping scheduled run.")
+        last_ran = read_last_nightly_date()
+        print(
+            f"Israel time is {now_il.strftime('%Y-%m-%d %H:%M %Z')} "
+            f"(window=05:00-09:59 IL, last_run={last_ran or 'never'}). Skipping."
+        )
         return
 
-    threshold = max(1, int(os.environ.get("THRESHOLD") or "400"))
-    keep_recent = max(1, int(os.environ.get("KEEP_RECENT") or "100"))
+    threshold = max(1, int(os.environ.get("THRESHOLD") or "200"))
+    keep_recent = max(1, int(os.environ.get("KEEP_RECENT") or "200"))
     batch_size = max(1, min(50, int(os.environ.get("BATCH_SIZE") or "30")))
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
@@ -372,7 +424,7 @@ def main():
         use_login=(not dry_run),
     )
 
-    # Read-only parallel scan to find extensions >= threshold
+    # Read-only parallel scan to find extensions exceeding threshold
     scan_rows = []
     qualifying = []
     scan_errors = []
@@ -395,28 +447,33 @@ def main():
             nw, ini, mf, oth = res
             cnt = len(nw)
             max_n = nw[-1][0] if nw else -1
-            qualifies = (cnt >= threshold) or (max_n >= threshold)
+            qualifies = extension_qualifies(nw, threshold, keep_recent)
             scan_rows.append((max_n, cnt, ext, ch_name, qualifies))
             if qualifies:
                 qualifying.append((ext, ch_name, state_key, cnt, max_n))
 
     scan_rows.sort(reverse=True)
     qualifying.sort(key=lambda r: (-r[3], -r[4], r[0]))
-    print(f"\n=== SCAN COMPLETE: {len(scan_rows)}/{len(target_exts)} dirs (errors={len(scan_errors)}) | qualifying (>={threshold})={len(qualifying)} ===")
+    op_label = ">" if threshold <= keep_recent else ">="
+    print(f"\n=== SCAN COMPLETE: {len(scan_rows)}/{len(target_exts)} dirs (errors={len(scan_errors)}) | qualifying ({op_label}{threshold})={len(qualifying)} ===")
     for ext, ch_name, state_key, cnt, max_n in qualifying:
         to_del_cnt = max(0, cnt - keep_recent)
         to_keep_cnt = min(cnt, keep_recent)
         print(f"  [QUALIFIES] {ext:12s} ({state_key:26s}): count={cnt:4d}, max={max_n:3d} -> would delete {to_del_cnt:4d}, keep/renumber {to_keep_cnt:3d} (000..{max(0, to_keep_cnt-1):03d})")
 
     if dry_run:
-        print("\nTop 10 extensions by max file number / count:")
-        for max_n, cnt, ext, ch_name, qualifies in scan_rows[:10]:
+        print("\nTop 15 extensions by max file number / count:")
+        for max_n, cnt, ext, ch_name, qualifies in scan_rows[:15]:
             print(f"  {ext:12s} ({ch_name:24s}): count={cnt:4d}, max={max_n:3d}, qualifies={qualifies}")
         print("\n=== DRY RUN COMPLETE: No files modified and no state changed. ===")
         return
 
+    today_str = now_il.strftime("%Y-%m-%d")
+
     if not qualifying:
-        print("No extensions reached the threshold. Nothing to do.")
+        print("No extensions exceeded the threshold. Nothing to do.")
+        if not explicit_paths and not scan_errors:
+            write_last_nightly_date(today_str)
         return
 
     print(f"\nStarting sequential rollover on {len(qualifying)} qualifying extensions...")
@@ -439,6 +496,10 @@ def main():
             print(f"Updated next_file_num in channels_state.json for {updated} channels (last_post_id preserved).")
         else:
             print("No channels_state.json changes needed.")
+
+    if not explicit_paths and warn_count == 0 and not scan_errors:
+        write_last_nightly_date(today_str)
+        print(f"Recorded nightly completion date: {today_str}")
 
 
 if __name__ == "__main__":

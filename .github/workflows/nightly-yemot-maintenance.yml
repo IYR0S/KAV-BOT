@@ -2,19 +2,19 @@ name: Nightly Yemot Maintenance (05:00 Israel)
 
 on:
   schedule:
-    # Run at 02:00 UTC and 03:00 UTC; script verifies Asia/Jerusalem hour == 5 (handles IST/IDT DST cleanly)
-    - cron: '0 2,3 * * *'
+    # Off-peak minute to reduce GitHub cron delay; script runs once per Israel day starting at 05:00 Asia/Jerusalem
+    - cron: '7 2,3 * * *'
   workflow_dispatch:
     inputs:
       threshold:
-        description: 'Minimum file count or max number to roll over (default 400)'
+        description: 'Maximum recordings allowed per extension before cleanup (default 200)'
         required: false
-        default: '400'
+        default: '200'
         type: string
       keep_recent:
-        description: 'Newest files to keep and renumber chronologically 000..N-1 (default 100)'
+        description: 'Newest recordings to keep and renumber chronologically 000..N-1 (default 200)'
         required: false
-        default: '100'
+        default: '200'
         type: string
       batch_size:
         description: 'Files per FileAction delete batch (default 30)'
@@ -22,7 +22,7 @@ on:
         default: '30'
         type: string
       paths:
-        description: 'Optional comma-separated extension paths (empty = all 69 CHANNELS)'
+        description: 'Optional comma-separated extension paths (empty = all CHANNELS in sync.py)'
         required: false
         default: ''
         type: string
@@ -56,8 +56,8 @@ jobs:
         env:
           YEMOT_NAME: ${{ secrets.NAME }}
           YEMOT_PASS: ${{ secrets.PASS }}
-          THRESHOLD: ${{ inputs.threshold || '400' }}
-          KEEP_RECENT: ${{ inputs.keep_recent || '100' }}
+          THRESHOLD: ${{ inputs.threshold || '200' }}
+          KEEP_RECENT: ${{ inputs.keep_recent || '200' }}
           BATCH_SIZE: ${{ inputs.batch_size || '30' }}
           PATHS: ${{ inputs.paths || '' }}
           DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
@@ -68,7 +68,7 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add channels_state.json
+          git add channels_state.json last_nightly_run.txt || true
           if ! git diff --staged --quiet; then
             git commit -m "Update channels_state.json after nightly Yemot maintenance"
             git pull --rebase

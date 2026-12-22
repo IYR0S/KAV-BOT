@@ -28,7 +28,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install dependencies
-        run: pip install gTTS requests beautifulsoup4
+        run: pip install gTTS requests beautifulsoup4 tzdata
 
       - name: Run sync script
         env:
@@ -36,13 +36,23 @@ jobs:
           PASS: ${{ secrets.PASS }}
         run: python sync.py
 
+      - name: Daily 05:00 Israel Yemot maintenance (keep newest 200)
+        env:
+          YEMOT_NAME: ${{ secrets.NAME }}
+          YEMOT_PASS: ${{ secrets.PASS }}
+          GITHUB_EVENT_NAME: auto
+          THRESHOLD: '200'
+          KEEP_RECENT: '200'
+          BATCH_SIZE: '30'
+        run: python3 -u .github/scripts/yemot_nightly_rollover.py
+
       - name: Save state
         if: ${{ !cancelled() }}
         run: |
-          rm -f temp_*.mp3 temp_*.wav temp_seg_*.mp3 temp_concat_*.txt
+          rm -f temp_*.mp3 temp_*.wav temp_seg_*.mp3 temp_joined_*.wav temp_concat_*.txt
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add channels_state.json last_shabbat_run.txt || true
+          git add channels_state.json last_shabbat_run.txt last_nightly_run.txt || true
           if ! git diff --staged --quiet; then
             git commit -m "Update state"
             git pull --rebase
