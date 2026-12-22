@@ -40,7 +40,7 @@ jobs:
         env:
           YEMOT_NAME: ${{ secrets.NAME }}
           YEMOT_PASS: ${{ secrets.PASS }}
-          GITHUB_EVENT_NAME: auto
+          RUN_MODE: auto
           THRESHOLD: '200'
           KEEP_RECENT: '200'
           BATCH_SIZE: '30'

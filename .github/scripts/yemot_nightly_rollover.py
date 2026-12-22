@@ -394,7 +394,7 @@ def update_state_dict(state, rollover_results):
 
 
 def main():
-    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+    event_name = (os.environ.get("RUN_MODE") or os.environ.get("GITHUB_EVENT_NAME") or "").strip().lower()
     should_run, now_il = should_run_at_israel_hour(event_name, target_hour=5, max_hour=9)
     if not should_run:
         last_ran = read_last_nightly_date()
