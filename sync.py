@@ -16,6 +16,7 @@ from gtts import gTTS
 
 PHONE_NUMBER = os.environ.get("NAME", "")
 PASSWORD = os.environ.get("PASS", "")
+YEMOT_API_KEY = os.environ.get("YEMOT_API_KEY", "").strip()
 INITIAL_FETCH = 5
 SPEECH_SPEED = 1.3529
 STATE_FILE = "channels_state.json"
@@ -32,9 +33,11 @@ MAX_UPLOADS_PER_RUN = 12
 MAX_POSTS_PER_CHANNEL = 3
 SYNC_BUDGET_SECONDS = 240
 YEMOT_COOLDOWN_SECONDS = 600
+YEMOT_FOLDER_COOLDOWN_SECONDS = 1800
+YEMOT_DEGRADED_UPLOAD_LIMIT = 4
 YEMOT_WRITE_GAP_SECONDS = 2.0
 HEALTH_KEY = '__sync_health__'
-RUN = {'deadline': float('inf'), 'uploads': 0, 'last_write': 0.0, 'failed': False, 'halt': False}
+RUN = {'deadline': float('inf'), 'uploads': 0, 'last_write': 0.0, 'failed': False, 'halt': False, 'directory_failures': 0, 'directory_auth_failure': False}
 
 ENDING_WINDOW_SIZE = 20
 ENDING_LEARN_THRESHOLD = 5
@@ -569,8 +572,23 @@ def halt_yemot(state, reason):
     save_state(state)
 
 
+def defer_directory(state, extension, reason):
+    """Isolate one slow folder; a second failure or explicit auth error stops all writes."""
+    health = state.setdefault(HEALTH_KEY, {})
+    folders = health.setdefault("folder_cooldown_until", {})
+    folders[extension] = max(float(folders.get(extension, 0)), time.time() + YEMOT_FOLDER_COOLDOWN_SECONDS)
+    RUN["failed"] = True
+    RUN["directory_failures"] += 1
+    if RUN["directory_auth_failure"] or RUN["directory_failures"] >= 2:
+        halt_yemot(state, f"{reason}; widespread or authentication failure")
+        return
+    print(f"YEMOT DEFERRED: {reason}; skipping this folder for 30 minutes, other folders remain bounded.", flush=True)
+    save_state(state)
+
+
 def budget_exhausted():
-    return RUN["halt"] or RUN["uploads"] >= MAX_UPLOADS_PER_RUN or time.monotonic() >= RUN["deadline"]
+    limit = min(MAX_UPLOADS_PER_RUN, YEMOT_DEGRADED_UPLOAD_LIMIT) if RUN["directory_failures"] else MAX_UPLOADS_PER_RUN
+    return RUN["halt"] or RUN["uploads"] >= limit or time.monotonic() >= RUN["deadline"]
 
 
 def pace_yemot_write():
@@ -1344,19 +1362,33 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
                     pass
 
 
+def yemot_auth(payload):
+    """The API key stays in an Authorization header, never a URL or log."""
+    params = dict(payload)
+    if YEMOT_API_KEY:
+        return params, {"Authorization": YEMOT_API_KEY}
+    params["token"] = f"{PHONE_NUMBER}:{PASSWORD}"
+    return params, {}
+
+
 def get_yemot_dir_files(extension):
+    RUN["directory_auth_failure"] = False
     try:
+        params, headers = yemot_auth({"path": f"ivr2:{extension}"})
         resp = SESSION.get(
             "https://www.call2all.co.il/ym/api/GetIVR2Dir",
-            params={
-                "token": f"{PHONE_NUMBER}:{PASSWORD}",
-                "path": f"ivr2:{extension}",
-            },
+            params=params,
+            headers=headers,
             timeout=20,
         )
+        RUN["directory_auth_failure"] = resp.status_code in (401, 403)
         data = resp.json()
-        if data.get("responseStatus") != "OK":
-            print(f"  GetIVR2Dir rejected {extension}: HTTP={resp.status_code}", flush=True)
+        status = data.get("responseStatus")
+        if resp.status_code != 200 or status != "OK":
+            RUN["directory_auth_failure"] = RUN["directory_auth_failure"] or status == "FORBIDDEN"
+            code = data.get("messageCode")
+            safe_status = status if status in ("OK", "ERROR", "FORBIDDEN", "EXCEPTION") else "unknown"
+            print(f"  GetIVR2Dir rejected {extension}: HTTP={resp.status_code}, status={safe_status}, code={code if isinstance(code, int) else 'unknown'}", flush=True)
             return None
         files = data.get("files", [])
         numbered = []
@@ -1373,10 +1405,7 @@ def get_yemot_dir_files(extension):
 
 
 def yemot_file_action(action, file_paths, target=None):
-    payload = {
-        "token": f"{PHONE_NUMBER}:{PASSWORD}",
-        "action": action,
-    }
+    payload, headers = yemot_auth({"action": action})
     for idx, p in enumerate(file_paths):
         payload[f"what{idx}"] = p
     if target is not None:
@@ -1384,7 +1413,7 @@ def yemot_file_action(action, file_paths, target=None):
     last_exc = None
     for attempt in range(3):
         try:
-            resp = SESSION.post("https://www.call2all.co.il/ym/api/FileAction", data=payload, timeout=90)
+            resp = SESSION.post("https://www.call2all.co.il/ym/api/FileAction", data=payload, headers=headers, timeout=90)
             return resp.json()
         except Exception as exc:
             last_exc = exc
@@ -1467,14 +1496,15 @@ def upload_to_yemot(local_file, extension, file_num):
     yemot_filename = f"{file_num:03d}.wav"
     pace_yemot_write()
     try:
+        payload, headers = yemot_auth({
+            "path": f"ivr2:{extension}/{yemot_filename}",
+            "convertAudio": "0",
+        })
         with open(local_file, "rb") as f:
             resp = SESSION.post(
                 "https://www.call2all.co.il/ym/api/UploadFile",
-                data={
-                    "token": f"{PHONE_NUMBER}:{PASSWORD}",
-                    "path": f"ivr2:{extension}/{yemot_filename}",
-                    "convertAudio": "0",
-                },
+                data=payload,
+                headers=headers,
                 files={"file": f},
                 timeout=(5, 45),
             )
@@ -1504,7 +1534,7 @@ def reconcile_pending(extension, ch_state, state):
     slot = int(pending["slot"])
     numbered = get_yemot_dir_files(extension)
     if numbered is None:
-        halt_yemot(state, f"directory verification failed for {extension}")
+        defer_directory(state, extension, f"directory verification failed for {extension}")
         return False
     matching = [name for num, name in numbered if num == slot]
     if not matching:
@@ -1519,8 +1549,9 @@ def reconcile_pending(extension, ch_state, state):
         halt_yemot(state, f"ambiguous occupied slot {extension}/{expected}; manual verification needed")
         return False
     try:
+        params, headers = yemot_auth({"path": f"ivr2:{extension}/{expected}"})
         with SESSION.get("https://www.call2all.co.il/ym/api/DownloadFile",
-                         params={"token": f"{PHONE_NUMBER}:{PASSWORD}", "path": f"ivr2:{extension}/{expected}"},
+                         params=params, headers=headers,
                          timeout=(5, 25), stream=True) as resp:
             resp.raise_for_status()
             digest = hashlib.sha256()
@@ -1675,7 +1706,7 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
             if not verified_dir:
                 numbered = get_yemot_dir_files(extension)
                 if numbered is None:
-                    halt_yemot(state, f"directory read failed for {extension}")
+                    defer_directory(state, extension, f"directory read failed for {extension}")
                     break
                 ch_state["next_file_num"] = max((num for num, _ in numbered), default=-1) + 1
                 verified_dir = True
@@ -1761,8 +1792,10 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
 
 
 def main():
-    if not PHONE_NUMBER or not PASSWORD:
-        raise RuntimeError("Missing required NAME/PASS environment variables")
+    if not YEMOT_API_KEY and (not PHONE_NUMBER or not PASSWORD):
+        raise RuntimeError("Missing YEMOT_API_KEY or legacy NAME/PASS environment variables")
+    if not YEMOT_API_KEY:
+        print("Yemot: using legacy credentials; configure the YEMOT_API_KEY Actions secret for the current API.", flush=True)
 
     if should_skip_for_shabbat():
         print("Shabbat interval active. Skipping run.")
@@ -1774,7 +1807,12 @@ def main():
         print("Yemot cooldown active: skipping uploads, no credits or writes attempted.", flush=True)
         return 2
 
-    RUN.update(deadline=time.monotonic() + SYNC_BUDGET_SECONDS, uploads=0, last_write=0.0, failed=False, halt=False)
+    RUN.update(deadline=time.monotonic() + SYNC_BUDGET_SECONDS, uploads=0, last_write=0.0, failed=False, halt=False,
+               directory_failures=0, directory_auth_failure=False)
+    folders = health.setdefault("folder_cooldown_until", {})
+    for ext, until in list(folders.items()):
+        if float(until) <= time.time():
+            folders.pop(ext, None)
     acronyms_db = load_or_build_acronyms()
     seen_channel_names = set()
     targets = []
@@ -1792,7 +1830,11 @@ def main():
             break
         index = (cursor + offset) % len(targets)
         channel, ext, state_key = targets[index]
-        sync_channel(channel, ext, state_key, state, acronyms_db)
+        if float(folders.get(ext, 0)) > time.time():
+            print(f"  Folder {ext} paused after an earlier read failure; no fetch, TTS, or write.", flush=True)
+            RUN["failed"] = True
+        else:
+            sync_channel(channel, ext, state_key, state, acronyms_db)
         # Rotate across channels, even on a failure or busy channel.
         health["cursor"] = (index + 1) % len(targets)
         save_state(state)

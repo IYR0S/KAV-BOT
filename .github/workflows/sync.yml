@@ -39,6 +39,7 @@ jobs:
         env:
           NAME: ${{ secrets.NAME }}
           PASS: ${{ secrets.PASS }}
+          YEMOT_API_KEY: ${{ secrets.YEMOT_API_KEY }}
         run: python sync.py
 
       - name: Daily 05:00 Israel Yemot maintenance (keep newest 200)
@@ -46,6 +47,7 @@ jobs:
         env:
           YEMOT_NAME: ${{ secrets.NAME }}
           YEMOT_PASS: ${{ secrets.PASS }}
+          YEMOT_API_KEY: ${{ secrets.YEMOT_API_KEY }}
           RUN_MODE: auto
           THRESHOLD: '200'
           KEEP_RECENT: '200'

@@ -159,12 +159,13 @@ def _assert_safe_numeric_wav_path(fp):
 
 
 class YemotClient:
-    def __init__(self, username, password, use_login=True):
+    def __init__(self, username, password, use_login=True, api_key=""):
         self.username = username
         self.password = password
-        self.use_login = use_login
+        self.api_key = api_key.strip()
+        self.use_login = use_login and not self.api_key
         self.fallback_token = f"{username}:{password}"
-        self.token = self.fallback_token
+        self.token = self.api_key or self.fallback_token
         self.token_lock = threading.Lock()
         self.tls = threading.local()
         self.last_write = 0.0
@@ -173,12 +174,21 @@ class YemotClient:
         if self.use_login:
             self.login()
 
+    def auth(self, payload):
+        params = dict(payload)
+        if self.api_key:
+            return params, {"Authorization": self.api_key}
+        params["token"] = self.token
+        return params, {}
+
     def sess(self):
         if not hasattr(self.tls, "sess"):
             self.tls.sess = requests.Session()
         return self.tls.sess
 
     def login(self):
+        if self.api_key:
+            return self.api_key
         with self.token_lock:
             try:
                 r = requests.get(
@@ -200,9 +210,10 @@ class YemotClient:
     def get_dir(self, path):
         for attempt in range(1):
             try:
+                params, headers = self.auth({"path": path})
                 r = self.sess().get(
                     f"{API}/GetIVR2Dir",
-                    params={"token": self.token, "path": path},
+                    params=params, headers=headers,
                     timeout=45,
                 )
                 d = r.json()
@@ -211,7 +222,9 @@ class YemotClient:
                 msg = str(d.get("message", ""))
                 if self.use_login and ("token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN"):
                     self.login()
-                print(f"  get_dir non-OK on {path} (attempt {attempt + 1}): {d.get('responseStatus')} {msg}")
+                status, code = d.get("responseStatus"), d.get("messageCode")
+                safe_status = status if status in ("OK", "ERROR", "FORBIDDEN", "EXCEPTION") else "unknown"
+                print(f"  get_dir non-OK on {path} (attempt {attempt + 1}): status={safe_status} code={code if isinstance(code, int) else 'unknown'}")
             except Exception as e:
                 print(f"  get_dir error on {path}: {type(e).__name__}")
             time.sleep(2 * (attempt + 1))
@@ -236,7 +249,7 @@ class YemotClient:
         for fp in full_paths:
             _assert_safe_numeric_wav_path(fp)
 
-        payload = {"token": self.token, "action": "delete"}
+        payload, headers = self.auth({"action": "delete"})
         for i, p in enumerate(full_paths):
             payload[f"what{i}"] = p
 
@@ -246,7 +259,7 @@ class YemotClient:
             self.pace_write()
             t_req = time.time()
             try:
-                r = self.sess().post(f"{API}/FileAction", data=payload, timeout=(5, 60))
+                r = self.sess().post(f"{API}/FileAction", data=payload, headers=headers, timeout=(5, 60))
                 dt = time.time() - t_req
                 d = r.json()
                 if d.get("responseStatus") == "OK":
@@ -276,16 +289,15 @@ class YemotClient:
         _assert_safe_numeric_wav_path(src_path)
         _assert_safe_numeric_wav_path(dst_path)
 
-        payload = {
-            "token": self.token,
+        payload, headers = self.auth({
             "action": "move",
             "what0": src_path,
             "target": dst_path,
-        }
+        })
         for attempt in range(1):
             self.pace_write()
             try:
-                r = self.sess().post(f"{API}/FileAction", data=payload, timeout=(5, 60))
+                r = self.sess().post(f"{API}/FileAction", data=payload, headers=headers, timeout=(5, 60))
                 d = r.json()
                 if d.get("responseStatus") == "OK":
                     return True, d
@@ -557,11 +569,12 @@ def main():
         f"batch_size={batch_size} | dry_run={dry_run} | dirs={len(target_exts)}"
     )
 
-    client = YemotClient(
-        os.environ["YEMOT_NAME"].strip(),
-        os.environ["YEMOT_PASS"].strip(),
-        use_login=(not dry_run),
-    )
+    username = os.environ.get("YEMOT_NAME", "").strip()
+    password = os.environ.get("YEMOT_PASS", "").strip()
+    api_key = os.environ.get("YEMOT_API_KEY", "").strip()
+    if not api_key and not (username and password):
+        raise RuntimeError("Missing YEMOT_API_KEY or legacy YEMOT_NAME/YEMOT_PASS")
+    client = YemotClient(username, password, use_login=(not dry_run), api_key=api_key)
 
     if delete_ranges_raw:
         if event_name in ("schedule", "auto"):

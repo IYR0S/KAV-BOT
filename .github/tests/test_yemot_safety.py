@@ -28,7 +28,7 @@ class Response:
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.old=os.getcwd(); os.chdir(self.tmp.name)
-        sync.RUN.update(deadline=float("inf"), uploads=0,last_write=0,failed=False,halt=False)
+        sync.RUN.update(deadline=float("inf"), uploads=0,last_write=0,failed=False,halt=False,directory_failures=0,directory_auth_failure=False)
         sync.PHONE_NUMBER="mock";sync.PASSWORD="mock"
         self.payload=b"fake test bytes, not audio";Path("test.bin").write_bytes(self.payload)
     def tearDown(self):
@@ -68,6 +68,61 @@ class Tests(unittest.TestCase):
             self.assertFalse(sync.upload_to_yemot("test.bin","2/1/0",8));post.assert_called_once()
         with patch.object(sync,"pace_yemot_write"),patch.object(sync.SESSION,"post",return_value=Response(200,{"responseStatus":"OK"})):
             self.assertTrue(sync.upload_to_yemot("test.bin","2/1/0",8))
+    def test_api_key_used_for_directory_and_upload(self):
+        with patch.object(sync,"YEMOT_API_KEY","fake-key"),patch.object(sync.SESSION,"get",return_value=Response(200,{"responseStatus":"OK","files":[{"name":"001.wav"}]})) as get:
+            self.assertEqual(sync.get_yemot_dir_files("2/1/0"),[(1,"001.wav")])
+            self.assertEqual(get.call_args.kwargs["headers"],{"Authorization":"fake-key"})
+            self.assertNotIn("token",get.call_args.kwargs["params"])
+        with patch.object(sync,"YEMOT_API_KEY","fake-key"),patch.object(sync,"pace_yemot_write"),patch.object(sync.SESSION,"post",return_value=Response(200,{"responseStatus":"OK"})) as post:
+            self.assertTrue(sync.upload_to_yemot("test.bin","2/1/0",8))
+            self.assertEqual(post.call_args.kwargs["headers"],{"Authorization":"fake-key"})
+            self.assertNotIn("token",post.call_args.kwargs["data"])
+        with patch.object(sync,"YEMOT_API_KEY",""):
+            self.assertEqual(sync.yemot_auth({"path":"x"}),({"path":"x","token":"mock:mock"},{}))
+    def test_key_only_main_skips_cooldown_without_legacy(self):
+        sync.save_state({sync.HEALTH_KEY:{"cooldown_until": time.time()+60}})
+        with patch.object(sync,"YEMOT_API_KEY","fake-key"),patch.object(sync,"PHONE_NUMBER",""),patch.object(sync,"PASSWORD",""),patch.object(sync,"should_skip_for_shabbat",return_value=False),patch.object(sync,"load_or_build_acronyms",side_effect=AssertionError("must not fetch")):
+            self.assertEqual(sync.main(),2)
+    def test_nightly_api_key_never_logs_in_and_uses_header(self):
+        with patch.object(nightly.requests,"get",side_effect=AssertionError("must not log in")):
+            client=nightly.YemotClient("","",use_login=True,api_key="fake-key")
+        self.assertFalse(client.use_login)
+        session=Session()
+        with patch.object(client,"sess",return_value=session),patch.object(session,"get",return_value=Response(200,{"responseStatus":"OK"})) as get:
+            self.assertEqual(client.get_dir("ivr2:2/1/0")["responseStatus"],"OK")
+            self.assertEqual(get.call_args.kwargs["headers"],{"Authorization":"fake-key"})
+            self.assertNotIn("token",get.call_args.kwargs["params"])
+        with patch.object(client,"sess",return_value=session),patch.object(client,"pace_write"),patch.object(session,"post",return_value=Response(200,{"responseStatus":"OK"})) as post:
+            self.assertTrue(client.delete_numeric_wavs(["ivr2:2/1/0/001.wav"])[0])
+            self.assertEqual(post.call_args.kwargs["headers"],{"Authorization":"fake-key"})
+            self.assertNotIn("token",post.call_args.kwargs["data"])
+    def test_single_slow_folder_isolated_then_global_second_failure(self):
+        s={}
+        sync.defer_directory(s,"2/1/2/1/3","simulated timeout")
+        self.assertFalse(sync.RUN["halt"])
+        self.assertGreater(s[sync.HEALTH_KEY]["folder_cooldown_until"]["2/1/2/1/3"],time.time())
+        sync.RUN["uploads"]=sync.YEMOT_DEGRADED_UPLOAD_LIMIT
+        self.assertTrue(sync.budget_exhausted())
+        sync.defer_directory(s,"2/1/0","simulated second timeout")
+        self.assertTrue(sync.RUN["halt"])
+        self.assertGreater(s[sync.HEALTH_KEY]["cooldown_until"],time.time())
+    def test_auth_failure_stops_immediately(self):
+        with patch.object(sync.SESSION,"get",return_value=Response(403,{"responseStatus":"FORBIDDEN"})):
+            self.assertIsNone(sync.get_yemot_dir_files("2/1/0"))
+        s={}
+        sync.defer_directory(s,"2/1/0","auth failure")
+        self.assertTrue(sync.RUN["halt"])
+    def test_quarantine_skips_fetch_and_preserves_pending(self):
+        ch,s=self.pending()
+        with patch.object(sync,"get_yemot_dir_files",return_value=None):
+            self.assertFalse(sync.reconcile_pending("2/1/0",ch,s))
+        self.assertIn("pending_upload",ch)
+        self.assertFalse(sync.RUN["halt"])
+        self.assertGreater(s[sync.HEALTH_KEY]["folder_cooldown_until"]["2/1/0"],time.time())
+        with patch.object(sync,"should_skip_for_shabbat",return_value=False),patch.object(sync,"load_or_build_acronyms",return_value={}),patch.object(sync,"CHANNEL_ENTRIES",[("a","2/1/0"),("b","2/1/1")]),patch.object(sync,"sync_channel",return_value=False) as run:
+            self.assertEqual(sync.main(),2)
+        self.assertEqual(run.call_count,1)
+        self.assertEqual(run.call_args.args[1],"2/1/1")
     def test_rotating_cursor_stops_after_failure(self):
         sync.save_state({})
         def fail(channel, ext, key, state, db): sync.halt_yemot(state, "simulated")
