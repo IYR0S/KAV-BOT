@@ -159,27 +159,16 @@ def _assert_safe_numeric_wav_path(fp):
 
 
 class YemotClient:
-    def __init__(self, username, password, use_login=True, api_key=""):
+    def __init__(self, username, password, use_login=True):
         self.username = username
         self.password = password
-        self.api_key = api_key.strip()
-        self.use_login = use_login and not self.api_key
+        self.use_login = use_login
         self.fallback_token = f"{username}:{password}"
-        self.token = self.api_key or self.fallback_token
+        self.token = self.fallback_token
         self.token_lock = threading.Lock()
         self.tls = threading.local()
-        self.last_write = 0.0
-        self.write_attempts = 0
-        self.write_failed = False
         if self.use_login:
             self.login()
-
-    def auth(self, payload):
-        params = dict(payload)
-        if self.api_key:
-            return params, {"Authorization": self.api_key}
-        params["token"] = self.token
-        return params, {}
 
     def sess(self):
         if not hasattr(self.tls, "sess"):
@@ -187,8 +176,6 @@ class YemotClient:
         return self.tls.sess
 
     def login(self):
-        if self.api_key:
-            return self.api_key
         with self.token_lock:
             try:
                 r = requests.get(
@@ -203,17 +190,16 @@ class YemotClient:
                     return self.token
                 print(f"Login returned {d.get('responseStatus')}; using direct token.")
             except Exception as e:
-                print(f"Login error ({type(e).__name__}); using direct token.")
+                print(f"Login error ({e}); using direct token.")
             self.token = self.fallback_token
             return self.token
 
     def get_dir(self, path):
-        for attempt in range(1):
+        for attempt in range(4):
             try:
-                params, headers = self.auth({"path": path})
                 r = self.sess().get(
                     f"{API}/GetIVR2Dir",
-                    params=params, headers=headers,
+                    params={"token": self.token, "path": path},
                     timeout=45,
                 )
                 d = r.json()
@@ -222,44 +208,24 @@ class YemotClient:
                 msg = str(d.get("message", ""))
                 if self.use_login and ("token" in msg.lower() or d.get("responseStatus") == "FORBIDDEN"):
                     self.login()
-                status, code = d.get("responseStatus"), d.get("messageCode")
-                safe_status = status if status in ("OK", "ERROR", "FORBIDDEN", "EXCEPTION") else "unknown"
-                print(f"  get_dir non-OK on {path} (attempt {attempt + 1}): status={safe_status} code={code if isinstance(code, int) else 'unknown'}")
+                print(f"  get_dir non-OK on {path} (attempt {attempt + 1}): {d.get('responseStatus')} {msg}")
             except Exception as e:
-                print(f"  get_dir error on {path}: {type(e).__name__}")
+                print(f"  get_dir retry {attempt + 1} on {path}: {e}")
             time.sleep(2 * (attempt + 1))
         return None
 
-    def pace_write(self):
-        delay = 2.0 - (time.monotonic() - self.last_write)
-        if delay > 0:
-            time.sleep(delay)
-        self.last_write = time.monotonic()
-        self.write_attempts += 1
-
-    def can_write(self):
-        if self.write_attempts >= 60:
-            print("Maintenance write budget reached; deferring remaining work.", flush=True)
-            self.write_failed = True
-        return not self.write_failed
-
     def delete_numeric_wavs(self, full_paths):
-        if not self.can_write():
-            return False, {"responseStatus": "DEFERRED"}, 0.0
         for fp in full_paths:
             _assert_safe_numeric_wav_path(fp)
 
-        payload, headers = self.auth({"action": "delete"})
+        payload = {"token": self.token, "action": "delete"}
         for i, p in enumerate(full_paths):
             payload[f"what{i}"] = p
 
-        # A timeout can mean the write actually happened. Do not repeat it
-        # blindly or hold the account lock for minutes.
-        for attempt in range(1):
-            self.pace_write()
+        for attempt in range(3):
             t_req = time.time()
             try:
-                r = self.sess().post(f"{API}/FileAction", data=payload, headers=headers, timeout=(5, 60))
+                r = self.sess().post(f"{API}/FileAction", data=payload, timeout=120)
                 dt = time.time() - t_req
                 d = r.json()
                 if d.get("responseStatus") == "OK":
@@ -271,33 +237,30 @@ class YemotClient:
                     continue
                 if isinstance(d.get("reports"), list):
                     print(f"  delete partial (n={len(full_paths)}, {dt:.1f}s): status={d.get('responseStatus')}")
-                    self.write_failed = True
                     return False, d, dt
-                print(f"  delete non-OK (n={len(full_paths)}, {dt:.1f}s, attempt {attempt + 1}): {d.get('responseStatus')}")
+                print(f"  delete non-OK (n={len(full_paths)}, {dt:.1f}s, attempt {attempt + 1}): {d}")
                 if dt >= 55 or d.get("exceptionClass") == "IllegalStateException":
-                    self.write_failed = True
+                    time.sleep(8)
                     return False, d, dt
             except Exception as e:
                 dt = time.time() - t_req
-                print(f"  delete error (n={len(full_paths)}, {dt:.1f}s): {type(e).__name__}")
-        self.write_failed = True
+                print(f"  delete retry {attempt + 1} (n={len(full_paths)}, {dt:.1f}s): {e}")
+            time.sleep(3 * (attempt + 1))
         return False, {"responseStatus": "FAILED"}, 0.0
 
     def move_numeric_wav(self, src_path, dst_path):
-        if not self.can_write():
-            return False, {"responseStatus": "DEFERRED"}
         _assert_safe_numeric_wav_path(src_path)
         _assert_safe_numeric_wav_path(dst_path)
 
-        payload, headers = self.auth({
+        payload = {
+            "token": self.token,
             "action": "move",
             "what0": src_path,
             "target": dst_path,
-        })
-        for attempt in range(1):
-            self.pace_write()
+        }
+        for attempt in range(4):
             try:
-                r = self.sess().post(f"{API}/FileAction", data=payload, headers=headers, timeout=(5, 60))
+                r = self.sess().post(f"{API}/FileAction", data=payload, timeout=60)
                 d = r.json()
                 if d.get("responseStatus") == "OK":
                     return True, d
@@ -306,10 +269,10 @@ class YemotClient:
                     self.login()
                     payload["token"] = self.token
                     continue
-                print(f"  move non-OK {src_path} -> {dst_path}: {d.get('responseStatus')}")
+                print(f"  move non-OK {src_path} -> {dst_path} (attempt {attempt + 1}): {d}")
             except Exception as e:
-                print(f"  move error {src_path} -> {dst_path}: {type(e).__name__}")
-        self.write_failed = True
+                print(f"  move retry {attempt + 1} {src_path} -> {dst_path}: {e}")
+            time.sleep(2 * (attempt + 1))
         return False, {"responseStatus": "FAILED"}
 
 
@@ -341,9 +304,7 @@ def rollover_single_extension(
 
     # Step 1: Delete older files outside keep_names in safe batches
     for i in range(0, len(to_delete), batch_size):
-        ok, _, _ = client.delete_numeric_wavs(to_delete[i:i + batch_size])
-        if not ok:
-            return {"ext": ext, "ch": ch_name, "state_key": effective_key, "ok": False, "err": "delete deferred", "next_file_num": None}
+        client.delete_numeric_wavs(to_delete[i:i + batch_size])
 
     # Step 2: Re-fetch directory and run up to 3 cleanup passes for any un-deleted old files
     if to_delete:
@@ -358,9 +319,7 @@ def rollover_single_extension(
             print(f"    Old-file cleanup pass {retry_pass + 1} on {ext}: {len(stragglers_old)} remaining...")
             sub_bs = min(15, batch_size)
             for j in range(0, len(stragglers_old), sub_bs):
-                ok, _, _ = client.delete_numeric_wavs(stragglers_old[j:j + sub_bs])
-                if not ok:
-                    return {"ext": ext, "ch": ch_name, "state_key": effective_key, "ok": False, "err": "cleanup deferred", "next_file_num": None}
+                client.delete_numeric_wavs(stragglers_old[j:j + sub_bs])
             after_del = client.get_dir(path)
             if not after_del:
                 return {"ext": ext, "ch": ch_name, "state_key": effective_key, "ok": False, "err": "cleanup get_dir failed", "next_file_num": None}
@@ -406,9 +365,8 @@ def rollover_single_extension(
                 occupied_slots.discard(old_num)
                 occupied_slots.add(new_slot)
             else:
-                # NEVER delete src when move fails or retry more writes under overload.
+                # NEVER delete src when move fails!
                 move_failed = True
-                break
 
     # Step 4: Final directory verification
     if did_renumber:
@@ -542,26 +500,13 @@ def main():
     threshold = max(1, int(os.environ.get("THRESHOLD") or "200"))
     keep_recent = max(1, int(os.environ.get("KEEP_RECENT") or "200"))
     renumber_threshold = max(keep_recent, int(os.environ.get("RENUMBER_THRESHOLD") or "700"))
-    batch_size = max(1, min(15, int(os.environ.get("BATCH_SIZE") or "30")))
+    batch_size = max(1, min(50, int(os.environ.get("BATCH_SIZE") or "30")))
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     explicit_paths = [p.strip().strip("/") for p in os.environ.get("PATHS", "").split(",") if p.strip()]
     delete_ranges_raw = (os.environ.get("DELETE_RANGES") or "").strip()
 
     ext_to_channel, ext_to_state_key = load_extension_targets()
     target_exts = explicit_paths if explicit_paths else list(ext_to_channel.keys())
-    deferred_pending = []
-    # Do not move an ambiguous upload before the publisher can reconcile it.
-    if not dry_run and not delete_ranges_raw and os.path.exists("channels_state.json"):
-        with open("channels_state.json", "r", encoding="utf-8") as f:
-            current_state = json.load(f)
-        health = current_state.get("__sync_health__", {})
-        if float(health.get("cooldown_until", 0)) > time.time():
-            print("Nightly maintenance deferred while Yemot is in cooldown; no writes.")
-            return
-        deferred_pending = [ext for ext in target_exts if current_state.get(ext_to_state_key.get(ext, ""), {}).get("pending_upload")]
-        target_exts = [ext for ext in target_exts if ext not in deferred_pending]
-        if deferred_pending:
-            print(f"Deferring {len(deferred_pending)} extensions with unverified uploads.")
 
     print(
         f"Nightly Yemot Maintenance | IL time: {now_il.strftime('%Y-%m-%d %H:%M %Z')} | "
@@ -569,12 +514,11 @@ def main():
         f"batch_size={batch_size} | dry_run={dry_run} | dirs={len(target_exts)}"
     )
 
-    username = os.environ.get("YEMOT_NAME", "").strip()
-    password = os.environ.get("YEMOT_PASS", "").strip()
-    api_key = os.environ.get("YEMOT_API_KEY", "").strip()
-    if not api_key and not (username and password):
-        raise RuntimeError("Missing YEMOT_API_KEY or legacy YEMOT_NAME/YEMOT_PASS")
-    client = YemotClient(username, password, use_login=(not dry_run), api_key=api_key)
+    client = YemotClient(
+        os.environ["YEMOT_NAME"].strip(),
+        os.environ["YEMOT_PASS"].strip(),
+        use_login=(not dry_run),
+    )
 
     if delete_ranges_raw:
         if event_name in ("schedule", "auto"):
@@ -609,26 +553,25 @@ def main():
             return ext, None
         return ext, classify_files(data.get("files"))
 
-    # One directory request at a time: the telephony account shares server resources.
-    for target in target_exts:
-        ext, res = scan_one(target)
-        ch_name = ext_to_channel.get(ext, "?")
-        state_key = ext_to_state_key.get(ext, ch_name)
-        if res is None:
-            scan_errors.append(ext)
-            print(f"  [SCAN_ERR] {ext} ({ch_name})")
-            break
-        nw, ini, mf, oth = res
-        cnt = len(nw)
-        max_n = nw[-1][0] if nw else -1
-        scanned_next_map[state_key] = (max_n + 1) if nw else 0
-        needs_del, needs_renum = extension_actions_needed(
-            nw, threshold, keep_recent, renumber_threshold=renumber_threshold
-        )
-        qualifies = needs_del or needs_renum
-        scan_rows.append((cnt, max_n, ext, ch_name, qualifies))
-        if qualifies:
-            qualifying.append((ext, ch_name, state_key, cnt, max_n, needs_del, needs_renum))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        for ext, res in ex.map(scan_one, target_exts):
+            ch_name = ext_to_channel.get(ext, "?")
+            state_key = ext_to_state_key.get(ext, ch_name)
+            if res is None:
+                scan_errors.append(ext)
+                print(f"  [SCAN_ERR] {ext} ({ch_name})")
+                continue
+            nw, ini, mf, oth = res
+            cnt = len(nw)
+            max_n = nw[-1][0] if nw else -1
+            scanned_next_map[state_key] = (max_n + 1) if nw else 0
+            needs_del, needs_renum = extension_actions_needed(
+                nw, threshold, keep_recent, renumber_threshold=renumber_threshold
+            )
+            qualifies = needs_del or needs_renum
+            scan_rows.append((cnt, max_n, ext, ch_name, qualifies))
+            if qualifies:
+                qualifying.append((ext, ch_name, state_key, cnt, max_n, needs_del, needs_renum))
 
     scan_rows.sort(reverse=True)
     # Process fast delete-only extensions first, then renumber extensions
@@ -657,18 +600,6 @@ def main():
     today_str = now_il.strftime("%Y-%m-%d")
 
     results = []
-    if scan_errors:
-        print("Nightly maintenance deferred: directory scan failed; no writes attempted.")
-        if os.path.exists("channels_state.json"):
-            with open("channels_state.json", "r", encoding="utf-8") as f:
-                state = json.load(f)
-            health = state.setdefault("__sync_health__", {})
-            health["cooldown_until"] = max(float(health.get("cooldown_until", 0)), time.time() + 600)
-            health["last_failure"] = "nightly directory read failed"
-            with open("channels_state.json.tmp", "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-            os.replace("channels_state.json.tmp", "channels_state.json")
-        return
     if not qualifying:
         print("No extensions exceeded the threshold. Syncing state if needed.")
     else:
@@ -685,9 +616,6 @@ def main():
                 renumber_threshold=renumber_threshold,
             )
             results.append(res)
-            if client.write_failed:
-                print("Nightly maintenance stopped after failed write; will rescan later.")
-                break
 
     ok_count = sum(1 for r in results if r.get("ok"))
     warn_count = sum(1 for r in results if not r.get("ok"))
@@ -697,19 +625,14 @@ def main():
         with open("channels_state.json", "r", encoding="utf-8") as f:
             state = json.load(f)
         updated = update_state_dict(state, results, scanned_next_map=scanned_next_map)
-        if client.write_failed:
-            health = state.setdefault("__sync_health__", {})
-            health["cooldown_until"] = max(float(health.get("cooldown_until", 0)), time.time() + 600)
-            health["last_failure"] = "nightly maintenance write failed"
-        if updated > 0 or client.write_failed:
-            with open("channels_state.json.tmp", "w", encoding="utf-8") as f:
+        if updated > 0:
+            with open("channels_state.json", "w", encoding="utf-8") as f:
                 json.dump(state, f, ensure_ascii=False, indent=2)
-            os.replace("channels_state.json.tmp", "channels_state.json")
             print(f"Updated next_file_num in channels_state.json for {updated} channels (last_post_id preserved).")
         else:
             print("No channels_state.json changes needed.")
 
-    if not explicit_paths and warn_count == 0 and not scan_errors and not deferred_pending and not client.write_failed and len(results) == len(qualifying):
+    if not explicit_paths and warn_count == 0 and not scan_errors:
         write_last_nightly_date(today_str)
         print(f"Recorded nightly completion date: {today_str}")
 

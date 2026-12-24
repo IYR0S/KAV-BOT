@@ -66,7 +66,6 @@ jobs:
         env:
           YEMOT_NAME: ${{ secrets.NAME }}
           YEMOT_PASS: ${{ secrets.PASS }}
-          YEMOT_API_KEY: ${{ secrets.YEMOT_API_KEY }}
           THRESHOLD: ${{ inputs.threshold || '200' }}
           KEEP_RECENT: ${{ inputs.keep_recent || '200' }}
           RENUMBER_THRESHOLD: ${{ inputs.renumber_threshold || '700' }}
