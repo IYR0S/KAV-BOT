@@ -55,6 +55,7 @@ SENTENCE_PAUSE_MS = 200
 COMMA_PAUSE_MS = 100
 WORD_STITCH_MS = 0
 
+USE_EDGE_TTS = False
 EDGE_TTS_VOICE = "he-IL-HilaNeural"
 EDGE_TTS_RATE = "+15%"
 EDGE_TTS_MAX_PAUSE_MS = 360
@@ -1660,7 +1661,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
         pre_filter = ""
 
         with _EDGE_STATE_LOCK:
-            use_edge = edge_tts is not None and _EDGE_CONSECUTIVE_FAILURES < EDGE_TTS_CIRCUIT_BREAKER_LIMIT
+            use_edge = USE_EDGE_TTS and edge_tts is not None and _EDGE_CONSECUTIVE_FAILURES < EDGE_TTS_CIRCUIT_BREAKER_LIMIT
 
         if use_edge:
             try:
@@ -1705,8 +1706,9 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
 
 
 def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
-    """Synthesize and master all unique new articles in parallel (shared IPv4 Edge-TTS batch +
-    parallel FFmpeg mastering + automatic gTTS Pro fallback). Returns dict[key -> (wav_path, engine, err)]."""
+    """Synthesize and master all unique new articles in parallel (gTTS Pro by default,
+    or Edge-TTS when USE_EDGE_TTS=True with automatic gTTS fallback).
+    Returns dict[key -> (wav_path, engine, err)]."""
     if not unique_prose_map:
         return {}
 
@@ -1714,8 +1716,9 @@ def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
     up48 = "aresample=48000:resampler=soxr" if has_soxr else "aresample=48000"
 
     t0 = time.time()
+    use_edge = USE_EDGE_TTS and edge_tts is not None
     edge_results = {}
-    if edge_tts is not None:
+    if use_edge:
         total_parts = sum(len(split_prose_sentences_for_parallel(txt)) for txt in unique_prose_map.values())
         print(
             f"Batch TTS: synthesizing {len(unique_prose_map)} unique article(s) "
@@ -1730,13 +1733,19 @@ def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
             f"Batch Edge-TTS done in {time.time() - t0:.2f}s ({ok_edge}/{len(unique_prose_map)} succeeded)",
             flush=True,
         )
+    else:
+        print(
+            f"Batch TTS: synthesizing {len(unique_prose_map)} unique article(s) "
+            f"with gTTS Pro (concurrency={AUDIO_MASTER_WORKERS})...",
+            flush=True,
+        )
 
     def _master_one(key, prose):
         temp_files = []
         uid = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}"
         out_wav = f"temp_batch_{key[:12]}_{uid}.wav"
         try:
-            mp3_parts, edge_err = edge_results.get(key, (None, "edge-tts unavailable"))
+            mp3_parts, edge_err = edge_results.get(key, (None, None))
             combined_pcm = None
             pre_filter = ""
             engine_label = ""
@@ -1752,7 +1761,7 @@ def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
                         flush=True,
                     )
                     combined_pcm = None
-            elif edge_err:
+            elif use_edge and edge_err:
                 print(
                     f"  Edge-TTS failed ({key[:8]}): {edge_err}. Falling back to gTTS Pro...",
                     flush=True,
@@ -1761,7 +1770,7 @@ def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
             if combined_pcm is None:
                 combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files, uid=uid)
                 if not combined_pcm:
-                    raise RuntimeError("Empty gTTS fallback output")
+                    raise RuntimeError("Empty gTTS output")
                 engine_label = f"gTTS-pro({n_chunks}ch,{'rubberband' if has_rubberband else 'atempo48k'})"
                 pre_filter = _gtts_pre_filter(up48, has_rubberband, speed)
 

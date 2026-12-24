@@ -39,7 +39,7 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: pip install -q gTTS edge-tts requests beautifulsoup4 tzdata
+        run: pip install -q gTTS requests beautifulsoup4 tzdata
 
       - name: Run sync script
         env:
