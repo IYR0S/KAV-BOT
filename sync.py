@@ -1,6 +1,7 @@
 from array import array
 import asyncio
 import concurrent.futures
+import math
 import threading
 import wave
 import sys
@@ -46,7 +47,7 @@ SENTENCE_PAUSE_MS = 200
 COMMA_PAUSE_MS = 100
 WORD_STITCH_MS = 0
 
-EDGE_TTS_VOICE = "he-IL-AvriNeural"
+EDGE_TTS_VOICE = "he-IL-HilaNeural"
 EDGE_TTS_RATE = "+15%"
 EDGE_TTS_MAX_PAUSE_MS = 360
 EDGE_TTS_MAX_RETRIES = 3
@@ -55,7 +56,7 @@ EDGE_TTS_CONNECT_TIMEOUT = 8
 EDGE_TTS_RECEIVE_TIMEOUT = 25
 EDGE_TTS_CIRCUIT_BREAKER_LIMIT = 3
 
-TELEPHONY_TARGET_LUFS = -18.0
+TELEPHONY_TARGET_LUFS = -18.5
 TELEPHONY_PEAK_LIMIT = 0.75
 TELEGRAM_FETCH_WORKERS = 6
 
@@ -1247,9 +1248,11 @@ def _get_ffmpeg_caps():
     return _FFMPEG_CAPS
 
 
-def cap_internal_silences_pcm24k(samples, sr=PCM_SAMPLE_RATE, max_pause_ms=EDGE_TTS_MAX_PAUSE_MS, threshold=220):
+def cap_internal_silences_pcm24k(samples, sr=PCM_SAMPLE_RATE, max_pause_ms=EDGE_TTS_MAX_PAUSE_MS, threshold=80):
     """Trim leading/trailing dead air and cap internal silences > max_pause_ms
-    (e.g. Edge-TTS's default ~850ms period pauses -> crisp 360ms radio-news pauses)."""
+    (e.g. Edge-TTS's default ~850ms period pauses -> crisp 360ms radio-news pauses).
+    Uses a low -52 dB threshold (80) and 15ms cosine crossfade so soft consonants
+    are never cut and shortened pauses have zero click or chop."""
     n = len(samples)
     if n == 0:
         return samples
@@ -1262,12 +1265,13 @@ def cap_internal_silences_pcm24k(samples, sr=PCM_SAMPLE_RATE, max_pause_ms=EDGE_
 
     first = next((idx for idx, s in enumerate(is_sil) if not s), 0)
     last = next((idx for idx in range(len(is_sil) - 1, -1, -1) if not is_sil[idx]), len(is_sil) - 1)
-    start_f = max(0, first - 2)
-    end_f = min(len(is_sil), last + 3)
+    start_f = max(0, first - 3)
+    end_f = min(len(is_sil), last + 4)
     if end_f <= start_f:
         return samples
 
     max_sil_frames = max(1, int(max_pause_ms / 10))
+    xfade = int(sr * 0.015)  # 15ms smooth cosine crossfade
     out = array("h")
     i = start_f
     while i < end_f:
@@ -1284,11 +1288,24 @@ def cap_internal_silences_pcm24k(samples, sr=PCM_SAMPLE_RATE, max_pause_ms=EDGE_
             else:
                 left = max_sil_frames // 2
                 right = max_sil_frames - left
-                out.extend(samples[i * win:(i + left) * win])
-                out.extend(samples[(j - right) * win:j * win])
+                l_seg = samples[i * win:(i + left) * win]
+                r_seg = samples[(j - right) * win:j * win]
+                cf = min(xfade, len(l_seg) // 2, len(r_seg) // 2)
+                if cf > 1:
+                    out.extend(l_seg[:-cf])
+                    for k in range(cf):
+                        t = k / (cf - 1)
+                        w_out = 0.5 * (1.0 + math.cos(math.pi * t))
+                        w_in = 1.0 - w_out
+                        val = round(l_seg[-cf + k] * w_out + r_seg[k] * w_in)
+                        out.append(max(-32768, min(32767, val)))
+                    out.extend(r_seg[cf:])
+                else:
+                    out.extend(l_seg)
+                    out.extend(r_seg)
             i = j
 
-    fade = min(int(sr * 0.004), len(out) // 4)
+    fade = min(int(sr * 0.005), len(out) // 4)
     if fade > 1:
         for k in range(fade):
             gain = k / fade
@@ -1373,18 +1390,19 @@ def master_telephony_wav(
     peak_limit=TELEPHONY_PEAK_LIMIT,
 ):
     """Broadcast-telephony 2-pass mastering in 48kHz float, downsampling to 8kHz s16 LAST
-    for crisp, echo-free, glitch-free phone playback at consistent -18 LUFS / -2.5 dBFS peak."""
+    for crisp, echo-free, chop-free phone playback at consistent -18.5 LUFS / -2.5 dBFS peak."""
     _, has_soxr = _get_ffmpeg_caps()
     down8 = "aresample=8000:resampler=soxr:precision=28" if has_soxr else "aresample=8000"
 
     tmp_48k = f"temp_master48_{os.getpid()}.wav"
     temp_files.append(tmp_48k)
 
+    # Apply telephony lowpass before ebur128 so target LUFS matches final 8kHz phone output accurately
     subprocess.run(
         [
             "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
             "-i", raw_wav_24k,
-            "-filter:a", pre_filter_chain,
+            "-filter:a", f"{pre_filter_chain},lowpass=f=3500:p=2",
             "-ar", "48000", "-ac", "1", "-vn", "-c:a", "pcm_f32le", tmp_48k,
         ],
         check=True,
@@ -1415,7 +1433,7 @@ def master_telephony_wav(
     post_chain = (
         f"volume={gain_db:.2f}dB,"
         f"alimiter=limit={peak_limit}:attack=5:release=50:level=false,"
-        f"lowpass=f=3500:p=2,{down8},"
+        f"lowpass=f=3550:p=2,{down8},"
         "afade=t=in:st=0:d=0.008,apad=pad_dur=0.12"
     )
     subprocess.run(
@@ -1449,7 +1467,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
         combined_pcm = None
         pre_filter = ""
 
-        # Primary engine: Microsoft Edge Neural Voice (Avri, native +15% speed, zero chunk splits)
+        # Primary engine: Microsoft Edge Neural Female Voice (Hila, native +15%, Ultra-Dry C EQ, zero compand/gating)
         if edge_tts is not None and _EDGE_CONSECUTIVE_FAILURES < EDGE_TTS_CIRCUIT_BREAKER_LIMIT:
             try:
                 print(f"  TTS Edge-TTS ({EDGE_TTS_VOICE} {EDGE_TTS_RATE}, {len(prose)} chars)...", flush=True)
@@ -1458,13 +1476,13 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
                 engine_label = f"edge-tts:{EDGE_TTS_VOICE}"
                 pre_filter = (
                     f"{up48},"
-                    "highpass=f=160:p=2,"
-                    "equalizer=f=230:t=q:w=1.0:g=-3.5,"
-                    "equalizer=f=450:t=q:w=1.2:g=-1.2,"
-                    "equalizer=f=1350:t=q:w=1.1:g=2.5,"
-                    "equalizer=f=2250:t=q:w=1.1:g=3.0,"
-                    "equalizer=f=3000:t=q:w=1.3:g=1.8,"
-                    "acompressor=threshold=-22dB:ratio=2.2:attack=15:release=140:makeup=1.5"
+                    "highpass=f=220:p=2,"
+                    "equalizer=f=240:t=q:w=1.1:g=-4.0,"
+                    "equalizer=f=540:t=q:w=0.9:g=-5.0,"
+                    "equalizer=f=1500:t=q:w=1.1:g=2.5,"
+                    "equalizer=f=2400:t=q:w=1.0:g=4.5,"
+                    "equalizer=f=3100:t=q:w=1.4:g=2.5,"
+                    "acompressor=threshold=-19dB:ratio=1.5:attack=20:release=85:makeup=1.0"
                 )
             except Exception as edge_err:
                 _EDGE_CONSECUTIVE_FAILURES += 1
@@ -1475,7 +1493,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
                 )
                 combined_pcm = None
 
-        # Automatic high-clarity fallback: gTTS + 48kHz float Rubberband (or 48kHz atempo) + telephony EQ
+        # Automatic high-clarity fallback: gTTS + 48kHz float Rubberband (or 48kHz atempo) + Ultra-Dry C EQ
         if combined_pcm is None:
             combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files)
             if not combined_pcm:
@@ -1488,12 +1506,13 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
             engine_label = f"gTTS-pro({n_chunks}ch,{'rubberband' if has_rubberband else 'atempo48k'})"
             pre_filter = (
                 f"{up48},{stretch_filter},"
-                "highpass=f=205:p=2,"
+                "highpass=f=215:p=2,"
                 "equalizer=f=240:t=q:w=1.0:g=-5.5,"
-                "equalizer=f=1500:t=q:w=1.2:g=2.0,"
-                "equalizer=f=2450:t=q:w=1.1:g=4.0,"
-                "equalizer=f=3150:t=q:w=1.4:g=1.8,"
-                "acompressor=threshold=-22dB:ratio=2.2:attack=15:release=140:makeup=1.5"
+                "equalizer=f=500:t=q:w=1.0:g=-3.5,"
+                "equalizer=f=1500:t=q:w=1.1:g=2.5,"
+                "equalizer=f=2450:t=q:w=1.0:g=4.5,"
+                "equalizer=f=3150:t=q:w=1.4:g=2.0,"
+                "acompressor=threshold=-19dB:ratio=1.5:attack=20:release=85:makeup=1.0"
             )
 
         if len(combined_pcm) < int(PCM_SAMPLE_RATE * 0.1):
