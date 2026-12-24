@@ -39,7 +39,7 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: pip install -q gTTS requests beautifulsoup4 tzdata
+        run: pip install -q gTTS requests beautifulsoup4 tzdata 'numpy>=1.26,<3' 'scipy>=1.11,<2'
 
       - name: Run sync script
         env:
