@@ -1,4 +1,7 @@
 from array import array
+import asyncio
+import concurrent.futures
+import threading
 import wave
 import sys
 import os
@@ -12,6 +15,11 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 from gtts import gTTS
+
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None
 
 PHONE_NUMBER = os.environ.get("NAME", "")
 PASSWORD = os.environ.get("PASS", "")
@@ -37,6 +45,19 @@ PCM_SAMPLE_RATE = 24000
 SENTENCE_PAUSE_MS = 200
 COMMA_PAUSE_MS = 100
 WORD_STITCH_MS = 0
+
+EDGE_TTS_VOICE = "he-IL-AvriNeural"
+EDGE_TTS_RATE = "+15%"
+EDGE_TTS_MAX_PAUSE_MS = 360
+EDGE_TTS_MAX_RETRIES = 3
+EDGE_TTS_RETRY_DELAY = 0.5
+EDGE_TTS_CONNECT_TIMEOUT = 8
+EDGE_TTS_RECEIVE_TIMEOUT = 25
+EDGE_TTS_CIRCUIT_BREAKER_LIMIT = 3
+
+TELEPHONY_TARGET_LUFS = -18.0
+TELEPHONY_PEAK_LIMIT = 0.75
+TELEGRAM_FETCH_WORKERS = 6
 
 CHANNEL_ENTRIES = [
     ("N12_news_Israel", "2/1/0"),
@@ -1199,57 +1220,284 @@ def soften_phone_audio(output_file):
         result.writeframes(samples.tobytes())
 
 
+_FFMPEG_CAPS = None
+_EDGE_CONSECUTIVE_FAILURES = 0
+
+
+def _get_ffmpeg_caps():
+    global _FFMPEG_CAPS
+    if _FFMPEG_CAPS is not None:
+        return _FFMPEG_CAPS
+    has_rubberband = False
+    has_soxr = False
+    try:
+        flt = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-filters"],
+            capture_output=True, text=True, timeout=15,
+        )
+        has_rubberband = " rubberband " in flt.stdout
+        ver = subprocess.run(
+            ["ffmpeg", "-version"],
+            capture_output=True, text=True, timeout=15,
+        )
+        has_soxr = "libsoxr" in ver.stdout
+    except Exception:
+        pass
+    _FFMPEG_CAPS = (has_rubberband, has_soxr)
+    return _FFMPEG_CAPS
+
+
+def cap_internal_silences_pcm24k(samples, sr=PCM_SAMPLE_RATE, max_pause_ms=EDGE_TTS_MAX_PAUSE_MS, threshold=220):
+    """Trim leading/trailing dead air and cap internal silences > max_pause_ms
+    (e.g. Edge-TTS's default ~850ms period pauses -> crisp 360ms radio-news pauses)."""
+    n = len(samples)
+    if n == 0:
+        return samples
+
+    win = max(1, int(sr * 0.010))  # 10ms frames
+    is_sil = []
+    for i in range(0, n, win):
+        seg = samples[i:i + win]
+        is_sil.append((max(abs(x) for x in seg) if seg else 0) < threshold)
+
+    first = next((idx for idx, s in enumerate(is_sil) if not s), 0)
+    last = next((idx for idx in range(len(is_sil) - 1, -1, -1) if not is_sil[idx]), len(is_sil) - 1)
+    start_f = max(0, first - 2)
+    end_f = min(len(is_sil), last + 3)
+    if end_f <= start_f:
+        return samples
+
+    max_sil_frames = max(1, int(max_pause_ms / 10))
+    out = array("h")
+    i = start_f
+    while i < end_f:
+        if not is_sil[i]:
+            out.extend(samples[i * win:(i + 1) * win])
+            i += 1
+        else:
+            j = i
+            while j < end_f and is_sil[j]:
+                j += 1
+            run = j - i
+            if run <= max_sil_frames:
+                out.extend(samples[i * win:j * win])
+            else:
+                left = max_sil_frames // 2
+                right = max_sil_frames - left
+                out.extend(samples[i * win:(i + left) * win])
+                out.extend(samples[(j - right) * win:j * win])
+            i = j
+
+    fade = min(int(sr * 0.004), len(out) // 4)
+    if fade > 1:
+        for k in range(fade):
+            gain = k / fade
+            out[k] = round(out[k] * gain)
+            out[-1 - k] = round(out[-1 - k] * gain)
+    return out
+
+
+async def _edge_tts_save_async(text, mp3_path):
+    comm = edge_tts.Communicate(
+        text,
+        EDGE_TTS_VOICE,
+        rate=EDGE_TTS_RATE,
+        connect_timeout=EDGE_TTS_CONNECT_TIMEOUT,
+        receive_timeout=EDGE_TTS_RECEIVE_TIMEOUT,
+        max_retries=EDGE_TTS_MAX_RETRIES,
+        retry_delay=EDGE_TTS_RETRY_DELAY,
+    )
+    await comm.save(mp3_path)
+
+
+def synthesize_edge_tts_pcm24k(prose, temp_files):
+    edge_mp3 = f"temp_edge_{os.getpid()}.mp3"
+    temp_files.append(edge_mp3)
+    asyncio.run(_edge_tts_save_async(prose, edge_mp3))
+    if not os.path.isfile(edge_mp3) or os.path.getsize(edge_mp3) < 256:
+        raise RuntimeError("Edge-TTS returned an empty audio file")
+    raw_pcm = decode_mp3_to_pcm24k(edge_mp3)
+    return cap_internal_silences_pcm24k(raw_pcm, sr=PCM_SAMPLE_RATE, max_pause_ms=EDGE_TTS_MAX_PAUSE_MS)
+
+
+def synthesize_gtts_pcm24k(prose, temp_files):
+    chunks = split_prose_for_tts(prose, limit=GTTS_CHUNK_MAX_CHARS)
+    if not chunks:
+        return array("h"), 0
+
+    combined_pcm = array("h")
+    for chunk_i, (chunk_text, boundary_kind) in enumerate(chunks):
+        seg_file = f"temp_seg_{os.getpid()}_{chunk_i}.mp3"
+        temp_files.append(seg_file)
+        print(
+            f"  gTTS chunk {chunk_i + 1}/{len(chunks)} ({len(chunk_text)} chars, next={boundary_kind})",
+            flush=True,
+        )
+        tts = gTTS(
+            text=chunk_text,
+            lang="iw",
+            tokenizer_func=lambda s: [s],
+            pre_processor_funcs=[],
+        )
+        tts.GOOGLE_TTS_MAX_CHARS = GTTS_API_MAX_CHARS
+        tts.save(seg_file)
+        if not os.path.isfile(seg_file) or os.path.getsize(seg_file) < 128:
+            raise RuntimeError(f"Google TTS returned an empty segment for chunk {chunk_i + 1}")
+
+        raw_pcm = decode_mp3_to_pcm24k(seg_file)
+        if boundary_kind == "word":
+            trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=14, keep_tail_ms=14)
+        else:
+            trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=18, keep_tail_ms=22)
+        combined_pcm.extend(trimmed_pcm)
+
+        if chunk_i < len(chunks) - 1:
+            if boundary_kind == "sentence":
+                pause_ms = SENTENCE_PAUSE_MS
+            elif boundary_kind == "comma":
+                pause_ms = COMMA_PAUSE_MS
+            else:
+                pause_ms = WORD_STITCH_MS
+            if pause_ms > 0:
+                combined_pcm.extend([0] * int(PCM_SAMPLE_RATE * pause_ms / 1000))
+
+    return combined_pcm, len(chunks)
+
+
+def master_telephony_wav(
+    raw_wav_24k,
+    output_file,
+    pre_filter_chain,
+    temp_files,
+    target_lufs=TELEPHONY_TARGET_LUFS,
+    peak_limit=TELEPHONY_PEAK_LIMIT,
+):
+    """Broadcast-telephony 2-pass mastering in 48kHz float, downsampling to 8kHz s16 LAST
+    for crisp, echo-free, glitch-free phone playback at consistent -18 LUFS / -2.5 dBFS peak."""
+    _, has_soxr = _get_ffmpeg_caps()
+    down8 = "aresample=8000:resampler=soxr:precision=28" if has_soxr else "aresample=8000"
+
+    tmp_48k = f"temp_master48_{os.getpid()}.wav"
+    temp_files.append(tmp_48k)
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", raw_wav_24k,
+            "-filter:a", pre_filter_chain,
+            "-ar", "48000", "-ac", "1", "-vn", "-c:a", "pcm_f32le", tmp_48k,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=180,
+    )
+
+    lufs_probe = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-i", tmp_48k,
+            "-af", "ebur128=framelog=quiet", "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    cur_lufs = target_lufs
+    for line in lufs_probe.stderr.splitlines():
+        if "I:" in line and "LUFS" in line:
+            try:
+                cur_lufs = float(line.split("I:")[1].split("LUFS")[0].strip())
+                break
+            except ValueError:
+                pass
+    gain_db = max(-12.0, min(14.0, target_lufs - cur_lufs))
+
+    post_chain = (
+        f"volume={gain_db:.2f}dB,"
+        f"alimiter=limit={peak_limit}:attack=5:release=50:level=false,"
+        f"lowpass=f=3500:p=2,{down8},"
+        "afade=t=in:st=0:d=0.008,apad=pad_dur=0.12"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", tmp_48k,
+            "-filter:a", post_chain,
+            "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=180,
+    )
+
+
 def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=None):
+    global _EDGE_CONSECUTIVE_FAILURES
+
     prose = merge_lines_to_prose(lines, line_meta=line_meta)
     if not prose or count_real_words(prose) == 0:
         return False
 
     prose = _truncate_prose(prose, max_chars=MAX_TTS_CHARS)
-    chunks = split_prose_for_tts(prose, limit=GTTS_CHUNK_MAX_CHARS)
-    if not chunks:
-        return False
-
     temp_files = []
-    combined_pcm = array("h")
+    has_rubberband, has_soxr = _get_ffmpeg_caps()
+    up48 = "aresample=48000:resampler=soxr" if has_soxr else "aresample=48000"
 
     try:
-        for chunk_i, (chunk_text, boundary_kind) in enumerate(chunks):
-            seg_file = f"temp_seg_{os.getpid()}_{chunk_i}.mp3"
-            temp_files.append(seg_file)
-            print(
-                f"  TTS chunk {chunk_i + 1}/{len(chunks)} ({len(chunk_text)} chars, next={boundary_kind})",
-                flush=True,
-            )
-            tts = gTTS(
-                text=chunk_text,
-                lang="iw",
-                tokenizer_func=lambda s: [s],
-                pre_processor_funcs=[],
-            )
-            tts.GOOGLE_TTS_MAX_CHARS = GTTS_API_MAX_CHARS
-            tts.save(seg_file)
-            if not os.path.isfile(seg_file) or os.path.getsize(seg_file) < 128:
-                raise RuntimeError(f"Google TTS returned an empty segment for chunk {chunk_i + 1}")
+        engine_label = ""
+        combined_pcm = None
+        pre_filter = ""
 
-            raw_pcm = decode_mp3_to_pcm24k(seg_file)
-            if boundary_kind == "word":
-                trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=14, keep_tail_ms=14)
-            else:
-                trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=18, keep_tail_ms=22)
-            combined_pcm.extend(trimmed_pcm)
+        # Primary engine: Microsoft Edge Neural Voice (Avri, native +15% speed, zero chunk splits)
+        if edge_tts is not None and _EDGE_CONSECUTIVE_FAILURES < EDGE_TTS_CIRCUIT_BREAKER_LIMIT:
+            try:
+                print(f"  TTS Edge-TTS ({EDGE_TTS_VOICE} {EDGE_TTS_RATE}, {len(prose)} chars)...", flush=True)
+                combined_pcm = synthesize_edge_tts_pcm24k(prose, temp_files)
+                _EDGE_CONSECUTIVE_FAILURES = 0
+                engine_label = f"edge-tts:{EDGE_TTS_VOICE}"
+                pre_filter = (
+                    f"{up48},"
+                    "highpass=f=160:p=2,"
+                    "equalizer=f=230:t=q:w=1.0:g=-3.5,"
+                    "equalizer=f=450:t=q:w=1.2:g=-1.2,"
+                    "equalizer=f=1350:t=q:w=1.1:g=2.5,"
+                    "equalizer=f=2250:t=q:w=1.1:g=3.0,"
+                    "equalizer=f=3000:t=q:w=1.3:g=1.8,"
+                    "acompressor=threshold=-22dB:ratio=2.2:attack=15:release=140:makeup=1.5"
+                )
+            except Exception as edge_err:
+                _EDGE_CONSECUTIVE_FAILURES += 1
+                print(
+                    f"  Edge-TTS failed ({_EDGE_CONSECUTIVE_FAILURES}/{EDGE_TTS_CIRCUIT_BREAKER_LIMIT}): "
+                    f"{type(edge_err).__name__}: {edge_err}. Falling back to gTTS Pro...",
+                    flush=True,
+                )
+                combined_pcm = None
 
-            if chunk_i < len(chunks) - 1:
-                if boundary_kind == "sentence":
-                    pause_ms = SENTENCE_PAUSE_MS
-                elif boundary_kind == "comma":
-                    pause_ms = COMMA_PAUSE_MS
-                else:
-                    pause_ms = WORD_STITCH_MS
-                if pause_ms > 0:
-                    combined_pcm.extend([0] * int(PCM_SAMPLE_RATE * pause_ms / 1000))
+        # Automatic high-clarity fallback: gTTS + 48kHz float Rubberband (or 48kHz atempo) + telephony EQ
+        if combined_pcm is None:
+            combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files)
+            if not combined_pcm:
+                return False
+            stretch_filter = (
+                f"rubberband=tempo={speed}:formant=preserved:transients=crisp:window=short:pitchq=consistency"
+                if has_rubberband
+                else f"atempo={speed}"
+            )
+            engine_label = f"gTTS-pro({n_chunks}ch,{'rubberband' if has_rubberband else 'atempo48k'})"
+            pre_filter = (
+                f"{up48},{stretch_filter},"
+                "highpass=f=205:p=2,"
+                "equalizer=f=240:t=q:w=1.0:g=-5.5,"
+                "equalizer=f=1500:t=q:w=1.2:g=2.0,"
+                "equalizer=f=2450:t=q:w=1.1:g=4.0,"
+                "equalizer=f=3150:t=q:w=1.4:g=1.8,"
+                "acompressor=threshold=-22dB:ratio=2.2:attack=15:release=140:makeup=1.5"
+            )
 
         if len(combined_pcm) < int(PCM_SAMPLE_RATE * 0.1):
-            raise RuntimeError("Combined PCM audio is unexpectedly short")
+            raise RuntimeError("Synthesized PCM audio is unexpectedly short")
 
         raw_wav = f"temp_joined_{os.getpid()}.wav"
         temp_files.append(raw_wav)
@@ -1261,27 +1509,8 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
             wf.setframerate(PCM_SAMPLE_RATE)
             wf.writeframes(combined_pcm.tobytes())
 
-        print("  Converting joined speech to phone WAV...", flush=True)
-        audio_filter = (
-            "afade=t=in:st=0:d=0.005,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
-            "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,"
-            "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
-            "aformat=sample_fmts=s16,asetpts=PTS-STARTPTS,apad=pad_len=200,"
-            f"atempo={speed},aformat=sample_fmts=s16,"
-            "highpass=f=240:p=2,lowpass=f=3450:p=2"
-        )
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-i", raw_wav,
-                "-filter:a", audio_filter,
-                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=180,
-        )
+        print("  Mastering broadcast-telephony 8kHz WAV...", flush=True)
+        master_telephony_wav(raw_wav, output_file, pre_filter, temp_files)
 
         with wave.open(output_file, "rb") as result:
             params = result.getparams()
@@ -1295,7 +1524,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
 
         soften_phone_audio(output_file)
         print(
-            f"  Audio ready: {len(chunks)} chunks, {len(prose)} chars, {os.path.getsize(output_file)} bytes",
+            f"  Audio ready [{engine_label}]: {len(prose)} chars, {os.path.getsize(output_file)} bytes",
             flush=True,
         )
         return os.path.exists(output_file) and os.path.getsize(output_file) > 0
@@ -1446,7 +1675,69 @@ def upload_to_yemot(local_file, extension, file_num):
         return False
 
 
-def sync_channel(channel_name, extension, state_key, state, acronyms_db):
+_TELEGRAM_TLS = threading.local()
+
+
+def _get_telegram_session():
+    sess = getattr(_TELEGRAM_TLS, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": "Mozilla/5.0"})
+        _TELEGRAM_TLS.session = sess
+    return sess
+
+
+def fetch_telegram_channel_html(channel_name, timeout=15):
+    """Fetch a single public Telegram channel HTML page using a thread-local session
+    with one polite retry on transient network/5xx/429 errors."""
+    sess = _get_telegram_session()
+    url = f"https://t.me/s/{channel_name}"
+    last_err = None
+    for attempt in range(2):
+        try:
+            res = sess.get(url, timeout=timeout)
+            if res.status_code == 200:
+                return 200, res.text, None
+            if res.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                time.sleep(1.0)
+                continue
+            return res.status_code, None, None
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(0.8)
+    return 0, None, str(last_err)
+
+
+def fetch_telegram_pages_parallel(channel_names, max_workers=TELEGRAM_FETCH_WORKERS):
+    """Fetch all unique Telegram channel pages concurrently without overloading Telegram."""
+    unique_channels = list(dict.fromkeys(channel_names))
+    if not unique_channels:
+        return {}
+    t0 = time.time()
+    workers = max(1, min(max_workers, len(unique_channels)))
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        future_map = {
+            executor.submit(fetch_telegram_channel_html, ch): ch
+            for ch in unique_channels
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            ch = future_map[fut]
+            try:
+                results[ch] = fut.result()
+            except Exception as e:
+                results[ch] = (0, None, str(e))
+    ok_cnt = sum(1 for st, html, _ in results.values() if st == 200 and html)
+    print(
+        f"Fetched {ok_cnt}/{len(unique_channels)} unique Telegram channels in "
+        f"{time.time() - t0:.2f}s ({workers} workers)",
+        flush=True,
+    )
+    return results
+
+
+def sync_channel(channel_name, extension, state_key, state, acronyms_db, prefetched=None):
     ch_state = state.setdefault(state_key, {
         "last_post_id": 0,
         "next_file_num": 0,
@@ -1465,12 +1756,22 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
     target_label = f"{channel_name} ({extension})"
 
     try:
-        res = SESSION.get(f"https://t.me/s/{channel_name}", timeout=15)
-        if res.status_code != 200:
-            print(f"HTTP {res.status_code} for {target_label}")
-            return False
+        if prefetched is not None:
+            status_code, html_text, fetch_err = prefetched
+            if fetch_err:
+                print(f"Fetch error for {target_label}: {fetch_err}")
+                return False
+            if status_code != 200 or not html_text:
+                print(f"HTTP {status_code} for {target_label}")
+                return False
+        else:
+            res = SESSION.get(f"https://t.me/s/{channel_name}", timeout=15)
+            if res.status_code != 200:
+                print(f"HTTP {res.status_code} for {target_label}")
+                return False
+            html_text = res.text
 
-        soup = BeautifulSoup(res.text, "html.parser")
+        soup = BeautifulSoup(html_text, "html.parser")
         wraps = soup.find_all("div", class_="tgme_widget_message_wrap")
         if not wraps:
             return False
@@ -1637,6 +1938,12 @@ def main():
     acronyms_db = load_or_build_acronyms()
     state = load_state()
 
+    # Prefetch all unique Telegram channel HTML pages in parallel (keeps Yemot uploads strictly sequential)
+    fetched_pages = fetch_telegram_pages_parallel(
+        [channel for channel, _ in CHANNEL_ENTRIES],
+        max_workers=TELEGRAM_FETCH_WORKERS,
+    )
+
     seen_channel_names = set()
     for channel, ext in CHANNEL_ENTRIES:
         if channel in seen_channel_names:
@@ -1645,7 +1952,14 @@ def main():
             state_key = channel
             seen_channel_names.add(channel)
 
-        changed = sync_channel(channel, ext, state_key, state, acronyms_db)
+        changed = sync_channel(
+            channel,
+            ext,
+            state_key,
+            state,
+            acronyms_db,
+            prefetched=fetched_pages.get(channel),
+        )
         if changed:
             save_state(state)
 

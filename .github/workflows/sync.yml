@@ -30,7 +30,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install dependencies
-        run: pip install gTTS requests beautifulsoup4 tzdata
+        run: pip install gTTS edge-tts requests beautifulsoup4 tzdata
 
       - name: Run sync script
         env:
@@ -52,7 +52,7 @@ jobs:
       - name: Save state
         if: ${{ !cancelled() }}
         run: |
-          rm -f temp_*.mp3 temp_*.wav temp_seg_*.mp3 temp_joined_*.wav temp_concat_*.txt
+          rm -f temp_*.mp3 temp_*.wav temp_seg_*.mp3 temp_edge_*.mp3 temp_joined_*.wav temp_master48_*.wav temp_concat_*.txt
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add channels_state.json last_shabbat_run.txt last_nightly_run.txt || true
