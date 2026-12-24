@@ -4,6 +4,7 @@ import sys
 import os
 import re
 import json
+import hashlib
 import time
 import subprocess
 import requests
@@ -26,6 +27,14 @@ ROLLOVER_THRESHOLD = 950
 KEEP_RECENT_FILES = 200
 MAX_TTS_CHARS = 2500
 MAX_TTS_RETRIES = 3
+# Protect the shared IVR: one writer, bounded burst, persistent backoff.
+MAX_UPLOADS_PER_RUN = 12
+MAX_POSTS_PER_CHANNEL = 3
+SYNC_BUDGET_SECONDS = 240
+YEMOT_COOLDOWN_SECONDS = 600
+YEMOT_WRITE_GAP_SECONDS = 2.0
+HEALTH_KEY = '__sync_health__'
+RUN = {'deadline': float('inf'), 'uploads': 0, 'last_write': 0.0, 'failed': False, 'halt': False}
 
 ENDING_WINDOW_SIZE = 20
 ENDING_LEARN_THRESHOLD = 5
@@ -537,14 +546,38 @@ def load_state():
                 data = json.load(f)
             if isinstance(data, dict):
                 return data
-        except Exception:
-            pass
+            raise ValueError("state is not a JSON object")
+        except Exception as exc:
+            raise RuntimeError("Invalid sync state; refusing to upload until repaired") from exc
     return {}
 
 
 def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+def halt_yemot(state, reason):
+    health = state.setdefault(HEALTH_KEY, {})
+    health["cooldown_until"] = max(float(health.get("cooldown_until", 0)), time.time() + YEMOT_COOLDOWN_SECONDS)
+    health["last_failure"] = reason
+    RUN["failed"] = True
+    RUN["halt"] = True
+    print(f"YEMOT PAUSED: {reason}; no further writes this run; retry after cooldown.", flush=True)
+    save_state(state)
+
+
+def budget_exhausted():
+    return RUN["halt"] or RUN["uploads"] >= MAX_UPLOADS_PER_RUN or time.monotonic() >= RUN["deadline"]
+
+
+def pace_yemot_write():
+    wait = YEMOT_WRITE_GAP_SECONDS - (time.monotonic() - RUN["last_write"])
+    if wait > 0:
+        time.sleep(wait)
+    RUN["last_write"] = time.monotonic()
 
 
 def strip_emojis_and_symbols(text):
@@ -1214,6 +1247,8 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
 
     try:
         for chunk_i, (chunk_text, boundary_kind) in enumerate(chunks):
+            if time.monotonic() >= RUN["deadline"]:
+                raise TimeoutError("sync budget reached before all TTS chunks completed")
             seg_file = f"temp_seg_{os.getpid()}_{chunk_i}.mp3"
             temp_files.append(seg_file)
             print(
@@ -1225,6 +1260,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
                 lang="iw",
                 tokenizer_func=lambda s: [s],
                 pre_processor_funcs=[],
+                timeout=(5, 20),
             )
             tts.GOOGLE_TTS_MAX_CHARS = GTTS_API_MAX_CHARS
             tts.save(seg_file)
@@ -1320,6 +1356,7 @@ def get_yemot_dir_files(extension):
         )
         data = resp.json()
         if data.get("responseStatus") != "OK":
+            print(f"  GetIVR2Dir rejected {extension}: HTTP={resp.status_code}", flush=True)
             return None
         files = data.get("files", [])
         numbered = []
@@ -1331,7 +1368,7 @@ def get_yemot_dir_files(extension):
         numbered.sort(key=lambda x: x[0])
         return numbered
     except Exception as e:
-        print(f"  GetIVR2Dir error on {extension}: {e}")
+        print(f"  GetIVR2Dir error on {extension}: {type(e).__name__}", flush=True)
         return None
 
 
@@ -1428,6 +1465,7 @@ def rollover_extension_safely(extension, ch_state):
 
 def upload_to_yemot(local_file, extension, file_num):
     yemot_filename = f"{file_num:03d}.wav"
+    pace_yemot_write()
     try:
         with open(local_file, "rb") as f:
             resp = SESSION.post(
@@ -1438,12 +1476,77 @@ def upload_to_yemot(local_file, extension, file_num):
                     "convertAudio": "0",
                 },
                 files={"file": f},
-                timeout=30,
+                timeout=(5, 45),
             )
-        return resp.json().get("responseStatus") == "OK"
-    except Exception as e:
-        print(f"  Upload error on {extension}/{yemot_filename}: {e}")
+        data = resp.json()
+        status = data.get("responseStatus")
+        if resp.status_code == 200 and status == "OK":
+            return True
+        # Do not print response bodies or URLs that might contain the credentials.
+        code = data.get("messageCode")
+        print(f"  Upload non-OK {extension}/{yemot_filename}: HTTP={resp.status_code}, status={status if status in ('OK', 'ERROR', 'FORBIDDEN', 'EXCEPTION') else 'unknown'}, code={code if isinstance(code, int) else 'unknown'}", flush=True)
         return False
+    except Exception as e:
+        print(f"  Upload error on {extension}/{yemot_filename}: {type(e).__name__}", flush=True)
+        return False
+
+
+def sha256_file(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def reconcile_pending(extension, ch_state, state):
+    """Never overwrite an ambiguous upload. Verify the actual uploaded bytes once."""
+    pending = ch_state.get("pending_upload")
+    if not pending:
+        return True
+    slot = int(pending["slot"])
+    numbered = get_yemot_dir_files(extension)
+    if numbered is None:
+        halt_yemot(state, f"directory verification failed for {extension}")
+        return False
+    matching = [name for num, name in numbered if num == slot]
+    if not matching:
+        # Nightly maintenance is deferred for this extension while pending.
+        # Nothing occupies this slot; a later attempt can safely retry.
+        ch_state.pop("pending_upload", None)
+        ch_state["next_file_num"] = max((num for num, _ in numbered), default=-1) + 1
+        save_state(state)
+        return True
+    expected = f"{slot:03d}.wav"
+    if matching != [expected]:
+        halt_yemot(state, f"ambiguous occupied slot {extension}/{expected}; manual verification needed")
+        return False
+    try:
+        with SESSION.get("https://www.call2all.co.il/ym/api/DownloadFile",
+                         params={"token": f"{PHONE_NUMBER}:{PASSWORD}", "path": f"ivr2:{extension}/{expected}"},
+                         timeout=(5, 25), stream=True) as resp:
+            resp.raise_for_status()
+            digest = hashlib.sha256()
+            count = 0
+            for block in resp.iter_content(65536):
+                count += len(block)
+                if count > int(pending["size"]):
+                    raise ValueError("download size mismatch")
+                digest.update(block)
+            if count != int(pending["size"]) or digest.hexdigest() != pending["sha256"]:
+                raise ValueError("download digest mismatch")
+    except Exception as exc:
+        halt_yemot(state, f"unverified pending upload {extension}/{expected}: {type(exc).__name__}")
+        return False
+    post_id = int(pending["post_id"])
+    ch_state["last_post_id"] = max(post_id, int(ch_state.get("last_post_id", 0)))
+    ch_state["seen_post_ids"] = sorted(set(ch_state.get("seen_post_ids", []) + [post_id]))[-50:]
+    fps = ch_state.setdefault("recent_fingerprints", [])
+    fps.append(pending["fingerprint"])
+    del fps[:-10]
+    ch_state.setdefault("tts_failures", {}).pop(str(post_id), None)
+    ch_state["next_file_num"] = max((num for num, _ in numbered), default=slot) + 1
+    ch_state.pop("pending_upload", None)
+    save_state(state)
+    print(f"  Recovered previously acknowledged file {extension}/{expected} (post #{post_id})", flush=True)
+    return True
 
 
 def sync_channel(channel_name, extension, state_key, state, acronyms_db):
@@ -1459,6 +1562,8 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
         "tts_failures": {},
     })
 
+    if not reconcile_pending(extension, ch_state, state):
+        return False
     seen_ids = set(ch_state.setdefault("seen_post_ids", []))
     recent_fps = ch_state.setdefault("recent_fingerprints", [])
     tts_failures = ch_state.setdefault("tts_failures", {})
@@ -1468,6 +1573,7 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
         res = SESSION.get(f"https://t.me/s/{channel_name}", timeout=15)
         if res.status_code != 200:
             print(f"HTTP {res.status_code} for {target_label}")
+            RUN["failed"] = True
             return False
 
         soup = BeautifulSoup(res.text, "html.parser")
@@ -1506,7 +1612,11 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
         state_changed = False
         print(f"Channel {target_label}: {len(new_posts)} new posts")
 
+        attempted = 0
+        verified_dir = False
         for post_id, wrap_div, text_div in new_posts:
+            if budget_exhausted() or attempted >= MAX_POSTS_PER_CHANNEL:
+                break
             if post_id in seen_ids or post_id <= ch_state.get("last_post_id", 0):
                 continue
 
@@ -1562,11 +1672,22 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
 
             expanded_lines = [expand_acronyms(ln, acronyms_db) for ln in lines]
 
+            if not verified_dir:
+                numbered = get_yemot_dir_files(extension)
+                if numbered is None:
+                    halt_yemot(state, f"directory read failed for {extension}")
+                    break
+                ch_state["next_file_num"] = max((num for num, _ in numbered), default=-1) + 1
+                verified_dir = True
+                state_changed = True
             next_num = ch_state.get("next_file_num", 0)
             if next_num >= ROLLOVER_THRESHOLD:
-                if not rollover_extension_safely(extension, ch_state):
-                    break
-                next_num = ch_state.get("next_file_num", 0)
+                # Avoid bulk delete/renumber on the hot publishing path.
+                # Nightly maintenance is responsible for making room.
+                print(f"  Deferred {extension}: slot {next_num} requires scheduled maintenance", flush=True)
+                RUN["failed"] = True
+                break
+            attempted += 1
 
             local_audio = f"temp_{state_key}_{post_id}.wav"
             try:
@@ -1586,20 +1707,30 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                         pass
                 fails = tts_failures.get(str(post_id), 0) + 1
                 tts_failures[str(post_id)] = fails
-                print(f"  TTS error on post #{post_id} (attempt {fails}/{MAX_TTS_RETRIES}): {e}")
-                if fails >= MAX_TTS_RETRIES:
-                    print(f"  Skipping stuck post #{post_id} after {MAX_TTS_RETRIES} failures.")
-                    ch_state["last_post_id"] = post_id
-                    seen_ids.add(post_id)
-                    tts_failures.pop(str(post_id), None)
-                    state_changed = True
-                    continue
-                else:
-                    break
+                print(f"  TTS error on post #{post_id} (attempt {fails}): {type(e).__name__}")
+                RUN["failed"] = True
+                state_changed = True
+                # Do not discard a post merely because the speech provider timed out.
+                # The next run retries; other channels can still be serviced.
+                break
 
+            if budget_exhausted():
+                if os.path.exists(local_audio):
+                    os.remove(local_audio)
+                break
             try:
+                # Persist the intent before sending. A lost response cannot cause
+                # a second write into the same slot without verification.
+                ch_state["pending_upload"] = {
+                    "slot": next_num, "post_id": post_id, "fingerprint": post_fingerprint,
+                    "size": os.path.getsize(local_audio), "sha256": sha256_file(local_audio),
+                }
+                ch_state["seen_post_ids"] = sorted(seen_ids)[-50:]
+                save_state(state)
+                RUN["uploads"] += 1
                 if upload_to_yemot(local_audio, extension, next_num):
                     print(f"  Uploaded {next_num:03d}.wav (post #{post_id})")
+                    ch_state.pop("pending_upload", None)
                     ch_state["next_file_num"] = next_num + 1
                     ch_state["last_post_id"] = post_id
                     seen_ids.add(post_id)
@@ -1610,6 +1741,8 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
                     state_changed = True
                 else:
                     print(f"  Upload failed for post #{post_id}")
+                    halt_yemot(state, f"upload failed for {extension}, post #{post_id}")
+                    state_changed = True
                     break
             finally:
                 if os.path.exists(local_audio):
@@ -1622,7 +1755,8 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db):
         return state_changed
 
     except Exception as e:
-        print(f"Error syncing {target_label}: {e}")
+        print(f"Error syncing {target_label}: {type(e).__name__}", flush=True)
+        RUN["failed"] = True
         return False
 
 
@@ -1634,21 +1768,39 @@ def main():
         print("Shabbat interval active. Skipping run.")
         return
 
-    acronyms_db = load_or_build_acronyms()
     state = load_state()
+    health = state.setdefault(HEALTH_KEY, {})
+    if float(health.get("cooldown_until", 0)) > time.time():
+        print("Yemot cooldown active: skipping uploads, no credits or writes attempted.", flush=True)
+        return 2
 
+    RUN.update(deadline=time.monotonic() + SYNC_BUDGET_SECONDS, uploads=0, last_write=0.0, failed=False, halt=False)
+    acronyms_db = load_or_build_acronyms()
     seen_channel_names = set()
+    targets = []
     for channel, ext in CHANNEL_ENTRIES:
         if channel in seen_channel_names:
             state_key = f"{channel}__{ext.replace('/', '_')}"
         else:
             state_key = channel
             seen_channel_names.add(channel)
+        targets.append((channel, ext, state_key))
 
-        changed = sync_channel(channel, ext, state_key, state, acronyms_db)
-        if changed:
-            save_state(state)
+    cursor = int(health.get("cursor", 0)) % len(targets)
+    for offset in range(len(targets)):
+        if budget_exhausted():
+            break
+        index = (cursor + offset) % len(targets)
+        channel, ext, state_key = targets[index]
+        sync_channel(channel, ext, state_key, state, acronyms_db)
+        # Rotate across channels, even on a failure or busy channel.
+        health["cursor"] = (index + 1) % len(targets)
+        save_state(state)
+        if RUN["halt"]:
+            break
+    print(f"SYNC SUMMARY: uploads_attempted={RUN['uploads']}, failures={RUN['failed']}, next_cursor={health.get('cursor', 0)}", flush=True)
+    return 2 if RUN["failed"] else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
