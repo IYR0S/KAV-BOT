@@ -33,7 +33,7 @@ except ImportError:
 PHONE_NUMBER = os.environ.get("NAME", "")
 PASSWORD = os.environ.get("PASS", "")
 INITIAL_FETCH = 5
-SPEECH_SPEED = 1.0  # natural cadence, as in approved voice demo
+SPEECH_SPEED = 1.3529  # original approved demo cadence
 STATE_FILE = "channels_state.json"
 SHABBAT_STATE_FILE = "last_shabbat_run.txt"
 ACRONYMS_DB_FILE = "acronyms_db.json"
@@ -1331,11 +1331,11 @@ _EDGE_STATE_LOCK = threading.Lock()
 
 
 def _hila_pre_filter(up48):
-    return up48  # no legacy harsh EQ; approved mastering handles the sound
+    return "anull"  # Edge voice uses its native cadence
 
 
 def _gtts_pre_filter(up48, has_rubberband, speed):
-    return up48  # no time stretching; preserve the original speech cadence
+    return f"atempo={max(0.5, min(2.0, float(speed))):.6f}"  # one tempo change, no legacy EQ
 
 
 def split_prose_sentences_for_parallel(
@@ -1648,6 +1648,42 @@ def _approved_voice_cleanup(samples, denoised_samples):
     return z.tobytes()
 
 
+def _phone_bass_cleanup(input_file, output_file):
+    """Remove the excess bass measured on actual uploaded article WAVs."""
+    import numpy as np
+    from scipy import signal, ndimage
+    sr=8000
+    with wave.open(input_file,"rb") as f:
+        if (f.getframerate(),f.getnchannels(),f.getsampwidth()) != (sr,1,2):
+            raise RuntimeError("Unexpected phone audio format for bass cleanup")
+        x=np.frombuffer(f.readframes(f.getnframes()),dtype="<i2").astype(np.float64)/32768
+    if len(x)<800:
+        raise RuntimeError("Phone audio too short for bass cleanup")
+    def filt(y,kind,hz,order=2):
+        return signal.sosfiltfilt(signal.butter(order,hz,btype=kind,fs=sr,output="sos"),y)
+    y=filt(x,"highpass",240,3)
+    low=filt(y,"lowpass",320)
+    mid=filt(y,"lowpass",2200)-low
+    high=y-low-mid
+    y=low*.25+mid*1.12+high*.97
+    energy=np.sqrt(np.mean(y*y))
+    if energy<1e-7:
+        raise RuntimeError("Silent phone audio after bass cleanup")
+    y*=min(2.5,10**(-19.5/20)/energy)
+    peak=ndimage.maximum_filter1d(abs(y),size=176,mode="nearest")
+    limiter=ndimage.minimum_filter1d(np.minimum(1,.70/np.maximum(peak,.001)),size=200,mode="nearest")
+    y*=ndimage.gaussian_filter1d(limiter,sigma=40,mode="nearest")
+    n=min(80,len(y)//2)
+    if n:
+        y[:n]*=np.linspace(0,1,n)
+        y[-n:]*=np.linspace(1,0,n)
+    y=np.r_[np.zeros(1200),y,np.zeros(1200)]
+    result=np.round(np.clip(y,-.99,.99)*32768).astype("<i2")
+    with wave.open(output_file,"wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(sr)
+        f.writeframes(result.tobytes())
+
+
 def master_telephony_wav(
     raw_wav_24k,
     output_file,
@@ -1703,17 +1739,26 @@ def master_telephony_wav(
         print("  AUDIO NOTICE: install numpy and scipy for approved voice isolation; using safe local FFmpeg cleanup.",flush=True)
         subprocess.run(
             ["ffmpeg","-y","-nostdin","-hide_banner","-loglevel","error","-i",clean8,
-             "-af","highpass=f=95,lowpass=f=3350,acompressor=threshold=0.1:ratio=2:attack=18:release=160:makeup=1.7,volume=4dB,alimiter=limit=0.75:level=0:latency=1,adelay=150:all=1,apad=pad_dur=0.15",
+             "-af",f"{pre_filter_chain or 'anull'},highpass=f=240:p=2,lowpass=f=3350,equalizer=f=270:t=q:w=0.9:g=-8,acompressor=threshold=0.1:ratio=2:attack=18:release=160:makeup=1.7,volume=4dB,alimiter=limit=0.75:level=0:latency=1,adelay=150:all=1,apad=pad_dur=0.15",
              "-ar","8000","-ac","1","-vn","-c:a","pcm_s16le",output_file],
             check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=180,
         )
         return
-    with wave.open(output_file,"wb") as wf:
+    isolated = f"temp_isolated_{uid}.wav"
+    paced = f"temp_paced_{uid}.wav"
+    temp_files.extend([isolated,paced])
+    with wave.open(isolated,"wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(8000)
         wf.writeframes(pcm)
-    print("  AUDIO: approved local voice isolation applied (8 kHz PCM).",flush=True)
+    subprocess.run(
+        ["ffmpeg","-y","-nostdin","-hide_banner","-loglevel","error",
+         "-i",isolated,"-af",pre_filter_chain or "anull","-ar","8000","-ac","1","-vn","-c:a","pcm_s16le",paced],
+        check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=180,
+    )
+    _phone_bass_cleanup(paced,output_file)
+    print("  AUDIO: approved local voice isolation applied (8 kHz PCM). Bass cleanup and demo cadence applied.",flush=True)
 
 
 def _finalize_pcm_to_phone_wav(combined_pcm, output_file, pre_filter, temp_files, uid):
@@ -1790,7 +1835,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
             combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files, uid=uid)
             if not combined_pcm:
                 return False
-            engine_label = f"gTTS-pro({n_chunks}ch,natural-cadence)"
+            engine_label = f"gTTS-pro({n_chunks}ch,demo-cadence)"
             pre_filter = _gtts_pre_filter(up48, has_rubberband, speed)
 
         print("  Mastering broadcast-telephony 8kHz WAV...", flush=True)
@@ -1875,7 +1920,7 @@ def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
                 combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files, uid=uid)
                 if not combined_pcm:
                     raise RuntimeError("Empty gTTS output")
-                engine_label = f"gTTS-pro({n_chunks}ch,natural-cadence)"
+                engine_label = f"gTTS-pro({n_chunks}ch,demo-cadence)"
                 pre_filter = _gtts_pre_filter(up48, has_rubberband, speed)
 
             ok = _finalize_pcm_to_phone_wav(combined_pcm, out_wav, pre_filter, temp_files, uid)
