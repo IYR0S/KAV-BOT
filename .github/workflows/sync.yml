@@ -26,11 +26,20 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-py311-kavbot-v1
+
+      - name: Install ffmpeg (only if missing, minimal)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
 
       - name: Install dependencies
-        run: pip install gTTS edge-tts requests beautifulsoup4 tzdata
+        run: pip install -q gTTS edge-tts requests beautifulsoup4 tzdata
 
       - name: Run sync script
         env:
@@ -52,7 +61,7 @@ jobs:
       - name: Save state
         if: ${{ !cancelled() }}
         run: |
-          rm -f temp_*.mp3 temp_*.wav temp_seg_*.mp3 temp_edge_*.mp3 temp_joined_*.wav temp_master48_*.wav temp_concat_*.txt
+          rm -f temp_*.mp3 temp_*.wav temp_seg_*.mp3 temp_edge_*.mp3 temp_batch_*.wav temp_joined_*.wav temp_master48_*.wav temp_concat_*.txt
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add channels_state.json last_shabbat_run.txt last_nightly_run.txt || true

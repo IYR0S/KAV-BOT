@@ -1,8 +1,11 @@
 from array import array
 import asyncio
 import concurrent.futures
+import hashlib
 import math
+import socket
 import threading
+import uuid
 import wave
 import sys
 import os
@@ -16,6 +19,11 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 from gtts import gTTS
+
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
 
 try:
     import edge_tts
@@ -51,14 +59,18 @@ EDGE_TTS_VOICE = "he-IL-HilaNeural"
 EDGE_TTS_RATE = "+15%"
 EDGE_TTS_MAX_PAUSE_MS = 360
 EDGE_TTS_MAX_RETRIES = 3
-EDGE_TTS_RETRY_DELAY = 0.5
+EDGE_TTS_RETRY_DELAY = 0.3
 EDGE_TTS_CONNECT_TIMEOUT = 8
-EDGE_TTS_RECEIVE_TIMEOUT = 25
+EDGE_TTS_RECEIVE_TIMEOUT = 22
 EDGE_TTS_CIRCUIT_BREAKER_LIMIT = 3
+EDGE_TTS_CONCURRENCY = 5
+EDGE_TTS_LONG_SPLIT_THRESHOLD = 360
+EDGE_TTS_LONG_PART_CHARS = 260
 
 TELEPHONY_TARGET_LUFS = -18.5
 TELEPHONY_PEAK_LIMIT = 0.75
 TELEGRAM_FETCH_WORKERS = 6
+AUDIO_MASTER_WORKERS = 4
 
 CHANNEL_ENTRIES = [
     ("N12_news_Israel", "2/1/0"),
@@ -1314,37 +1326,192 @@ def cap_internal_silences_pcm24k(samples, sr=PCM_SAMPLE_RATE, max_pause_ms=EDGE_
     return out
 
 
-async def _edge_tts_save_async(text, mp3_path):
-    comm = edge_tts.Communicate(
-        text,
-        EDGE_TTS_VOICE,
-        rate=EDGE_TTS_RATE,
-        connect_timeout=EDGE_TTS_CONNECT_TIMEOUT,
-        receive_timeout=EDGE_TTS_RECEIVE_TIMEOUT,
-        max_retries=EDGE_TTS_MAX_RETRIES,
-        retry_delay=EDGE_TTS_RETRY_DELAY,
+_EDGE_STATE_LOCK = threading.Lock()
+
+
+def _hila_pre_filter(up48):
+    return (
+        f"{up48},"
+        "highpass=f=220:p=2,"
+        "equalizer=f=240:t=q:w=1.1:g=-4.0,"
+        "equalizer=f=540:t=q:w=0.9:g=-5.0,"
+        "equalizer=f=1500:t=q:w=1.1:g=2.5,"
+        "equalizer=f=2400:t=q:w=1.0:g=4.5,"
+        "equalizer=f=3100:t=q:w=1.4:g=2.5,"
+        "acompressor=threshold=-19dB:ratio=1.5:attack=20:release=85:makeup=1.0"
     )
-    await comm.save(mp3_path)
 
 
-def synthesize_edge_tts_pcm24k(prose, temp_files):
-    edge_mp3 = f"temp_edge_{os.getpid()}.mp3"
-    temp_files.append(edge_mp3)
-    asyncio.run(_edge_tts_save_async(prose, edge_mp3))
-    if not os.path.isfile(edge_mp3) or os.path.getsize(edge_mp3) < 256:
-        raise RuntimeError("Edge-TTS returned an empty audio file")
-    raw_pcm = decode_mp3_to_pcm24k(edge_mp3)
-    return cap_internal_silences_pcm24k(raw_pcm, sr=PCM_SAMPLE_RATE, max_pause_ms=EDGE_TTS_MAX_PAUSE_MS)
+def _gtts_pre_filter(up48, has_rubberband, speed):
+    stretch_filter = (
+        f"rubberband=tempo={speed}:formant=preserved:transients=crisp:window=short:pitchq=consistency"
+        if has_rubberband
+        else f"atempo={speed}"
+    )
+    return (
+        f"{up48},{stretch_filter},"
+        "highpass=f=215:p=2,"
+        "equalizer=f=240:t=q:w=1.0:g=-5.5,"
+        "equalizer=f=500:t=q:w=1.0:g=-3.5,"
+        "equalizer=f=1500:t=q:w=1.1:g=2.5,"
+        "equalizer=f=2450:t=q:w=1.0:g=4.5,"
+        "equalizer=f=3150:t=q:w=1.4:g=2.0,"
+        "acompressor=threshold=-19dB:ratio=1.5:attack=20:release=85:makeup=1.0"
+    )
 
 
-def synthesize_gtts_pcm24k(prose, temp_files):
+def split_prose_sentences_for_parallel(
+    prose,
+    threshold=EDGE_TTS_LONG_SPLIT_THRESHOLD,
+    max_part_chars=EDGE_TTS_LONG_PART_CHARS,
+):
+    """For long articles (> threshold chars), split ONLY at full terminal sentence boundaries
+    (. ! ? followed by whitespace) so parts synthesize in parallel with zero mid-sentence cuts."""
+    prose = prose.strip()
+    if len(prose) <= threshold:
+        return [prose]
+    sents = [s.strip() for s in re.split(r'(?<=[.!?])\s+', prose) if s.strip()]
+    if len(sents) <= 1:
+        return [prose]
+    groups = []
+    cur = ""
+    for s in sents:
+        if cur and len(cur) + 1 + len(s) > max_part_chars:
+            groups.append(cur)
+            cur = s
+        else:
+            cur = f"{cur} {s}".strip() if cur else s
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def decode_mp3_bytes_to_pcm24k(mp3_bytes):
+    res = subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", "pipe:0",
+            "-ar", str(PCM_SAMPLE_RATE), "-ac", "1", "-f", "s16le", "-",
+        ],
+        input=mp3_bytes,
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    samples = array("h")
+    samples.frombytes(res.stdout)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples
+
+
+async def _edge_tts_stream_bytes_async(text, connector=None, sem=None):
+    async def _run():
+        kwargs = {
+            "rate": EDGE_TTS_RATE,
+            "connect_timeout": EDGE_TTS_CONNECT_TIMEOUT,
+            "receive_timeout": EDGE_TTS_RECEIVE_TIMEOUT,
+            "max_retries": EDGE_TTS_MAX_RETRIES,
+            "retry_delay": EDGE_TTS_RETRY_DELAY,
+        }
+        if connector is not None:
+            kwargs["connector"] = connector
+        comm = edge_tts.Communicate(text, EDGE_TTS_VOICE, **kwargs)
+        buf = bytearray()
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                buf.extend(chunk["data"])
+        if len(buf) < 256:
+            raise RuntimeError("Edge-TTS returned an empty audio stream")
+        return bytes(buf)
+
+    if sem is not None:
+        async with sem:
+            return await _run()
+    return await _run()
+
+
+async def _edge_tts_article_async(prose, connector=None, sem=None):
+    parts = split_prose_sentences_for_parallel(prose)
+    if len(parts) == 1:
+        return [await _edge_tts_stream_bytes_async(parts[0], connector=connector, sem=sem)]
+    return list(
+        await asyncio.gather(
+            *(_edge_tts_stream_bytes_async(p, connector=connector, sem=sem) for p in parts)
+        )
+    )
+
+
+async def synthesize_edge_batch_async(prose_map, concurrency=EDGE_TTS_CONCURRENCY):
+    """Synthesize all unique articles concurrently over a shared IPv4 TCPConnector."""
+    if not prose_map:
+        return {}
+    connector = (
+        aiohttp.TCPConnector(family=socket.AF_INET, limit=max(12, concurrency + 4))
+        if aiohttp is not None
+        else None
+    )
+    sem = asyncio.Semaphore(max(1, concurrency))
+    results = {}
+
+    async def _one(key, text):
+        try:
+            mp3_parts = await _edge_tts_article_async(text, connector=connector, sem=sem)
+            results[key] = (mp3_parts, None)
+        except Exception as e:
+            results[key] = (None, f"{type(e).__name__}: {e}")
+
+    try:
+        await asyncio.gather(*(_one(k, v) for k, v in prose_map.items()))
+    finally:
+        if connector is not None:
+            await connector.close()
+    return results
+
+
+def assemble_edge_parts_pcm24k(mp3_parts):
+    combined = array("h")
+    pause_samples = int(PCM_SAMPLE_RATE * EDGE_TTS_MAX_PAUSE_MS / 1000)
+    for idx, mp3_bytes in enumerate(mp3_parts):
+        raw_pcm = decode_mp3_bytes_to_pcm24k(mp3_bytes)
+        clean_pcm = cap_internal_silences_pcm24k(
+            raw_pcm,
+            sr=PCM_SAMPLE_RATE,
+            max_pause_ms=EDGE_TTS_MAX_PAUSE_MS,
+        )
+        combined.extend(clean_pcm)
+        if idx < len(mp3_parts) - 1 and pause_samples > 0:
+            combined.extend([0] * pause_samples)
+    return combined
+
+
+def synthesize_edge_tts_pcm24k(prose, temp_files=None):
+    async def _single():
+        connector = (
+            aiohttp.TCPConnector(family=socket.AF_INET, limit=8)
+            if aiohttp is not None
+            else None
+        )
+        sem = asyncio.Semaphore(EDGE_TTS_CONCURRENCY)
+        try:
+            return await _edge_tts_article_async(prose, connector=connector, sem=sem)
+        finally:
+            if connector is not None:
+                await connector.close()
+
+    mp3_parts = asyncio.run(_single())
+    return assemble_edge_parts_pcm24k(mp3_parts)
+
+
+def synthesize_gtts_pcm24k(prose, temp_files, uid=None):
+    uid = uid or f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}"
     chunks = split_prose_for_tts(prose, limit=GTTS_CHUNK_MAX_CHARS)
     if not chunks:
         return array("h"), 0
 
     combined_pcm = array("h")
     for chunk_i, (chunk_text, boundary_kind) in enumerate(chunks):
-        seg_file = f"temp_seg_{os.getpid()}_{chunk_i}.mp3"
+        seg_file = f"temp_seg_{uid}_{chunk_i}.mp3"
         temp_files.append(seg_file)
         print(
             f"  gTTS chunk {chunk_i + 1}/{len(chunks)} ({len(chunk_text)} chars, next={boundary_kind})",
@@ -1388,40 +1555,34 @@ def master_telephony_wav(
     temp_files,
     target_lufs=TELEPHONY_TARGET_LUFS,
     peak_limit=TELEPHONY_PEAK_LIMIT,
+    uid=None,
 ):
-    """Broadcast-telephony 2-pass mastering in 48kHz float, downsampling to 8kHz s16 LAST
-    for crisp, echo-free, chop-free phone playback at consistent -18.5 LUFS / -2.5 dBFS peak."""
+    """Broadcast-telephony 2-pass mastering in 48kHz float (measuring ebur128 inline in Pass 1),
+    downsampling to 8kHz s16 LAST for crisp, echo-free, chop-free phone playback at -18.5 LUFS."""
     _, has_soxr = _get_ffmpeg_caps()
     down8 = "aresample=8000:resampler=soxr:precision=28" if has_soxr else "aresample=8000"
+    uid = uid or f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}"
 
-    tmp_48k = f"temp_master48_{os.getpid()}.wav"
+    tmp_48k = f"temp_master48_{uid}.wav"
     temp_files.append(tmp_48k)
 
-    # Apply telephony lowpass before ebur128 so target LUFS matches final 8kHz phone output accurately
-    subprocess.run(
+    # Pass 1 + inline ebur128 measurement (ebur128 is bit-exact pass-through, saves a full ffmpeg spawn)
+    pass1 = subprocess.run(
         [
-            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "ffmpeg", "-y", "-nostdin", "-hide_banner",
             "-i", raw_wav_24k,
-            "-filter:a", f"{pre_filter_chain},lowpass=f=3500:p=2",
+            "-filter:a", f"{pre_filter_chain},lowpass=f=3500:p=2,ebur128=framelog=quiet",
             "-ar", "48000", "-ac", "1", "-vn", "-c:a", "pcm_f32le", tmp_48k,
         ],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        text=True,
         timeout=180,
     )
 
-    lufs_probe = subprocess.run(
-        [
-            "ffmpeg", "-nostdin", "-hide_banner", "-i", tmp_48k,
-            "-af", "ebur128=framelog=quiet", "-f", "null", "-",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
     cur_lufs = target_lufs
-    for line in lufs_probe.stderr.splitlines():
+    for line in pass1.stderr.splitlines():
         if "I:" in line and "LUFS" in line:
             try:
                 cur_lufs = float(line.split("I:")[1].split("LUFS")[0].strip())
@@ -1450,6 +1611,36 @@ def master_telephony_wav(
     )
 
 
+def _finalize_pcm_to_phone_wav(combined_pcm, output_file, pre_filter, temp_files, uid):
+    if len(combined_pcm) < int(PCM_SAMPLE_RATE * 0.1):
+        raise RuntimeError("Synthesized PCM audio is unexpectedly short")
+
+    raw_wav = f"temp_joined_{uid}.wav"
+    temp_files.append(raw_wav)
+    if sys.byteorder != "little":
+        combined_pcm.byteswap()
+    with wave.open(raw_wav, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(PCM_SAMPLE_RATE)
+        wf.writeframes(combined_pcm.tobytes())
+
+    master_telephony_wav(raw_wav, output_file, pre_filter, temp_files, uid=uid)
+
+    with wave.open(output_file, "rb") as result:
+        params = result.getparams()
+        if (
+            params.nchannels != 1
+            or params.sampwidth != 2
+            or params.framerate != 8000
+            or params.nframes < 800
+        ):
+            raise RuntimeError("Generated WAV is incomplete or has an unexpected format")
+
+    soften_phone_audio(output_file)
+    return os.path.exists(output_file) and os.path.getsize(output_file) > 0
+
+
 def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=None):
     global _EDGE_CONSECUTIVE_FAILURES
 
@@ -1459,6 +1650,7 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
 
     prose = _truncate_prose(prose, max_chars=MAX_TTS_CHARS)
     temp_files = []
+    uid = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}"
     has_rubberband, has_soxr = _get_ffmpeg_caps()
     up48 = "aresample=48000:resampler=soxr" if has_soxr else "aresample=48000"
 
@@ -1467,86 +1659,42 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
         combined_pcm = None
         pre_filter = ""
 
-        # Primary engine: Microsoft Edge Neural Female Voice (Hila, native +15%, Ultra-Dry C EQ, zero compand/gating)
-        if edge_tts is not None and _EDGE_CONSECUTIVE_FAILURES < EDGE_TTS_CIRCUIT_BREAKER_LIMIT:
+        with _EDGE_STATE_LOCK:
+            use_edge = edge_tts is not None and _EDGE_CONSECUTIVE_FAILURES < EDGE_TTS_CIRCUIT_BREAKER_LIMIT
+
+        if use_edge:
             try:
                 print(f"  TTS Edge-TTS ({EDGE_TTS_VOICE} {EDGE_TTS_RATE}, {len(prose)} chars)...", flush=True)
                 combined_pcm = synthesize_edge_tts_pcm24k(prose, temp_files)
-                _EDGE_CONSECUTIVE_FAILURES = 0
+                with _EDGE_STATE_LOCK:
+                    _EDGE_CONSECUTIVE_FAILURES = 0
                 engine_label = f"edge-tts:{EDGE_TTS_VOICE}"
-                pre_filter = (
-                    f"{up48},"
-                    "highpass=f=220:p=2,"
-                    "equalizer=f=240:t=q:w=1.1:g=-4.0,"
-                    "equalizer=f=540:t=q:w=0.9:g=-5.0,"
-                    "equalizer=f=1500:t=q:w=1.1:g=2.5,"
-                    "equalizer=f=2400:t=q:w=1.0:g=4.5,"
-                    "equalizer=f=3100:t=q:w=1.4:g=2.5,"
-                    "acompressor=threshold=-19dB:ratio=1.5:attack=20:release=85:makeup=1.0"
-                )
+                pre_filter = _hila_pre_filter(up48)
             except Exception as edge_err:
-                _EDGE_CONSECUTIVE_FAILURES += 1
+                with _EDGE_STATE_LOCK:
+                    _EDGE_CONSECUTIVE_FAILURES += 1
+                    fail_cnt = _EDGE_CONSECUTIVE_FAILURES
                 print(
-                    f"  Edge-TTS failed ({_EDGE_CONSECUTIVE_FAILURES}/{EDGE_TTS_CIRCUIT_BREAKER_LIMIT}): "
+                    f"  Edge-TTS failed ({fail_cnt}/{EDGE_TTS_CIRCUIT_BREAKER_LIMIT}): "
                     f"{type(edge_err).__name__}: {edge_err}. Falling back to gTTS Pro...",
                     flush=True,
                 )
                 combined_pcm = None
 
-        # Automatic high-clarity fallback: gTTS + 48kHz float Rubberband (or 48kHz atempo) + Ultra-Dry C EQ
         if combined_pcm is None:
-            combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files)
+            combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files, uid=uid)
             if not combined_pcm:
                 return False
-            stretch_filter = (
-                f"rubberband=tempo={speed}:formant=preserved:transients=crisp:window=short:pitchq=consistency"
-                if has_rubberband
-                else f"atempo={speed}"
-            )
             engine_label = f"gTTS-pro({n_chunks}ch,{'rubberband' if has_rubberband else 'atempo48k'})"
-            pre_filter = (
-                f"{up48},{stretch_filter},"
-                "highpass=f=215:p=2,"
-                "equalizer=f=240:t=q:w=1.0:g=-5.5,"
-                "equalizer=f=500:t=q:w=1.0:g=-3.5,"
-                "equalizer=f=1500:t=q:w=1.1:g=2.5,"
-                "equalizer=f=2450:t=q:w=1.0:g=4.5,"
-                "equalizer=f=3150:t=q:w=1.4:g=2.0,"
-                "acompressor=threshold=-19dB:ratio=1.5:attack=20:release=85:makeup=1.0"
-            )
-
-        if len(combined_pcm) < int(PCM_SAMPLE_RATE * 0.1):
-            raise RuntimeError("Synthesized PCM audio is unexpectedly short")
-
-        raw_wav = f"temp_joined_{os.getpid()}.wav"
-        temp_files.append(raw_wav)
-        if sys.byteorder != "little":
-            combined_pcm.byteswap()
-        with wave.open(raw_wav, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(PCM_SAMPLE_RATE)
-            wf.writeframes(combined_pcm.tobytes())
+            pre_filter = _gtts_pre_filter(up48, has_rubberband, speed)
 
         print("  Mastering broadcast-telephony 8kHz WAV...", flush=True)
-        master_telephony_wav(raw_wav, output_file, pre_filter, temp_files)
-
-        with wave.open(output_file, "rb") as result:
-            params = result.getparams()
-            if (
-                params.nchannels != 1
-                or params.sampwidth != 2
-                or params.framerate != 8000
-                or params.nframes < 800
-            ):
-                raise RuntimeError("Generated WAV is incomplete or has an unexpected format")
-
-        soften_phone_audio(output_file)
+        ok = _finalize_pcm_to_phone_wav(combined_pcm, output_file, pre_filter, temp_files, uid)
         print(
             f"  Audio ready [{engine_label}]: {len(prose)} chars, {os.path.getsize(output_file)} bytes",
             flush=True,
         )
-        return os.path.exists(output_file) and os.path.getsize(output_file) > 0
+        return ok
     finally:
         for tf in temp_files:
             if os.path.exists(tf):
@@ -1554,6 +1702,104 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
                     os.remove(tf)
                 except Exception:
                     pass
+
+
+def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
+    """Synthesize and master all unique new articles in parallel (shared IPv4 Edge-TTS batch +
+    parallel FFmpeg mastering + automatic gTTS Pro fallback). Returns dict[key -> (wav_path, engine, err)]."""
+    if not unique_prose_map:
+        return {}
+
+    has_rubberband, has_soxr = _get_ffmpeg_caps()
+    up48 = "aresample=48000:resampler=soxr" if has_soxr else "aresample=48000"
+
+    t0 = time.time()
+    edge_results = {}
+    if edge_tts is not None:
+        total_parts = sum(len(split_prose_sentences_for_parallel(txt)) for txt in unique_prose_map.values())
+        print(
+            f"Batch TTS: synthesizing {len(unique_prose_map)} unique article(s) "
+            f"({total_parts} Edge-TTS stream(s), concurrency={EDGE_TTS_CONCURRENCY})...",
+            flush=True,
+        )
+        edge_results = asyncio.run(
+            synthesize_edge_batch_async(unique_prose_map, concurrency=EDGE_TTS_CONCURRENCY)
+        )
+        ok_edge = sum(1 for parts, _ in edge_results.values() if parts)
+        print(
+            f"Batch Edge-TTS done in {time.time() - t0:.2f}s ({ok_edge}/{len(unique_prose_map)} succeeded)",
+            flush=True,
+        )
+
+    def _master_one(key, prose):
+        temp_files = []
+        uid = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}"
+        out_wav = f"temp_batch_{key[:12]}_{uid}.wav"
+        try:
+            mp3_parts, edge_err = edge_results.get(key, (None, "edge-tts unavailable"))
+            combined_pcm = None
+            pre_filter = ""
+            engine_label = ""
+
+            if mp3_parts:
+                try:
+                    combined_pcm = assemble_edge_parts_pcm24k(mp3_parts)
+                    engine_label = f"edge-tts:{EDGE_TTS_VOICE}"
+                    pre_filter = _hila_pre_filter(up48)
+                except Exception as dec_err:
+                    print(
+                        f"  Edge-TTS decode warning ({key[:8]}): {dec_err}; falling back to gTTS Pro...",
+                        flush=True,
+                    )
+                    combined_pcm = None
+            elif edge_err:
+                print(
+                    f"  Edge-TTS failed ({key[:8]}): {edge_err}. Falling back to gTTS Pro...",
+                    flush=True,
+                )
+
+            if combined_pcm is None:
+                combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files, uid=uid)
+                if not combined_pcm:
+                    raise RuntimeError("Empty gTTS fallback output")
+                engine_label = f"gTTS-pro({n_chunks}ch,{'rubberband' if has_rubberband else 'atempo48k'})"
+                pre_filter = _gtts_pre_filter(up48, has_rubberband, speed)
+
+            ok = _finalize_pcm_to_phone_wav(combined_pcm, out_wav, pre_filter, temp_files, uid)
+            if not ok:
+                raise RuntimeError("Empty audio output")
+            return key, (out_wav, engine_label, None)
+        except Exception as e:
+            if os.path.exists(out_wav):
+                try:
+                    os.remove(out_wav)
+                except Exception:
+                    pass
+            return key, (None, "", f"{type(e).__name__}: {e}")
+        finally:
+            for tf in temp_files:
+                if os.path.exists(tf):
+                    try:
+                        os.remove(tf)
+                    except Exception:
+                        pass
+
+    t_m = time.time()
+    workers = max(1, min(AUDIO_MASTER_WORKERS, len(unique_prose_map)))
+    final_map = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_master_one, k, txt) for k, txt in unique_prose_map.items()]
+        for fut in concurrent.futures.as_completed(futs):
+            k, val = fut.result()
+            final_map[k] = val
+
+    ok_total = sum(1 for wav_p, _, _ in final_map.values() if wav_p)
+    print(
+        f"Batch mastering done in {time.time() - t_m:.2f}s | total audio prep {time.time() - t0:.2f}s "
+        f"({ok_total}/{len(unique_prose_map)} ready)",
+        flush=True,
+    )
+    return final_map
 
 
 def get_yemot_dir_files(extension):
@@ -1756,8 +2002,8 @@ def fetch_telegram_pages_parallel(channel_names, max_workers=TELEGRAM_FETCH_WORK
     return results
 
 
-def sync_channel(channel_name, extension, state_key, state, acronyms_db, prefetched=None):
-    ch_state = state.setdefault(state_key, {
+def _ensure_channel_state(state, state_key):
+    return state.setdefault(state_key, {
         "last_post_id": 0,
         "next_file_num": 0,
         "seen_post_ids": [],
@@ -1769,9 +2015,13 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db, prefetc
         "tts_failures": {},
     })
 
+
+def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, prefetched=None):
+    """Parse prefetched Telegram HTML and produce an ordered list of skip/upload actions
+    without running TTS or Yemot I/O yet so all audio can be synthesized in parallel."""
+    ch_state = _ensure_channel_state(state, state_key)
     seen_ids = set(ch_state.setdefault("seen_post_ids", []))
-    recent_fps = ch_state.setdefault("recent_fingerprints", [])
-    tts_failures = ch_state.setdefault("tts_failures", {})
+    rolling_fps = list(ch_state.setdefault("recent_fingerprints", []))
     target_label = f"{channel_name} ({extension})"
 
     try:
@@ -1779,21 +2029,21 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db, prefetc
             status_code, html_text, fetch_err = prefetched
             if fetch_err:
                 print(f"Fetch error for {target_label}: {fetch_err}")
-                return False
+                return None
             if status_code != 200 or not html_text:
                 print(f"HTTP {status_code} for {target_label}")
-                return False
+                return None
         else:
             res = SESSION.get(f"https://t.me/s/{channel_name}", timeout=15)
             if res.status_code != 200:
                 print(f"HTTP {res.status_code} for {target_label}")
-                return False
+                return None
             html_text = res.text
 
         soup = BeautifulSoup(html_text, "html.parser")
         wraps = soup.find_all("div", class_="tgme_widget_message_wrap")
         if not wraps:
-            return False
+            return None
 
         posts = []
         for w in wraps:
@@ -1810,31 +2060,26 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db, prefetc
             posts.append((post_id, w, text_div))
 
         if not posts:
-            return False
+            return None
 
         posts.sort(key=lambda x: x[0])
         last_post_id = ch_state.get("last_post_id", 0)
-
         if last_post_id == 0:
             new_posts = posts[-INITIAL_FETCH:]
         else:
             new_posts = [p for p in posts if p[0] > last_post_id and p[0] not in seen_ids]
 
         if not new_posts:
-            return False
+            return None
 
-        state_changed = False
-        print(f"Channel {target_label}: {len(new_posts)} new posts")
-
+        actions = []
+        learned_changed = False
         for post_id, wrap_div, text_div in new_posts:
-            if post_id in seen_ids or post_id <= ch_state.get("last_post_id", 0):
+            if post_id in seen_ids or post_id <= last_post_id:
                 continue
 
             if has_inline_button(wrap_div):
-                print(f"  Skipping post #{post_id} (inline Telegram button detected)")
-                ch_state["last_post_id"] = post_id
-                seen_ids.add(post_id)
-                state_changed = True
+                actions.append(("skip", post_id, "inline Telegram button detected"))
                 continue
 
             raw_full_text, lines, line_meta = extract_clean_lines_from_html(
@@ -1844,106 +2089,155 @@ def sync_channel(channel_name, extension, state_key, state, acronyms_db, prefetc
             )
 
             if should_drop_post_for_target(raw_full_text, channel_name, extension):
-                print(f"  Skipping post #{post_id} (target drop rule matched for {extension})")
-                ch_state["last_post_id"] = post_id
-                seen_ids.add(post_id)
-                state_changed = True
+                actions.append(("skip", post_id, f"target drop rule matched for {extension}"))
                 continue
 
             is_ad, ad_reason = is_advertisement(raw_full_text)
             if is_ad:
-                print(f"  Skipping post #{post_id} (ad filter: {ad_reason})")
-                ch_state["last_post_id"] = post_id
-                seen_ids.add(post_id)
-                state_changed = True
+                actions.append(("skip", post_id, f"ad filter: {ad_reason}"))
                 continue
 
             if not lines:
-                ch_state["last_post_id"] = post_id
-                seen_ids.add(post_id)
-                state_changed = True
+                actions.append(("skip", post_id, None))
                 continue
 
             lines = apply_and_update_ending_learning(lines, ch_state, target_label)
             line_meta = line_meta[:len(lines)]
-            state_changed = True
+            learned_changed = True
 
             if not lines or count_real_words(" ".join(lines)) < 2:
-                ch_state["last_post_id"] = post_id
-                seen_ids.add(post_id)
+                actions.append(("skip", post_id, None))
                 continue
 
             post_fingerprint = normalize_for_compare(" ".join(lines))
-            if is_similar_to_recent(post_fingerprint, recent_fps):
-                print(f"  Skipping post #{post_id} (edited/duplicate content detected)")
-                ch_state["last_post_id"] = post_id
-                seen_ids.add(post_id)
+            if is_similar_to_recent(post_fingerprint, rolling_fps):
+                actions.append(("skip", post_id, "edited/duplicate content detected"))
                 continue
 
             expanded_lines = [expand_acronyms(ln, acronyms_db) for ln in lines]
+            prose = merge_lines_to_prose(expanded_lines, line_meta=line_meta)
+            if not prose or count_real_words(prose) == 0:
+                actions.append(("skip", post_id, None))
+                continue
 
-            next_num = ch_state.get("next_file_num", 0)
-            if next_num >= ROLLOVER_THRESHOLD:
-                if not rollover_extension_safely(extension, ch_state):
-                    break
-                next_num = ch_state.get("next_file_num", 0)
+            prose = _truncate_prose(prose, max_chars=MAX_TTS_CHARS)
+            prose_key = hashlib.sha256(prose.encode("utf-8")).hexdigest()[:16]
+            rolling_fps.append(post_fingerprint)
+            if len(rolling_fps) > 10:
+                del rolling_fps[:-10]
+            actions.append(("upload", post_id, prose_key, prose, post_fingerprint))
 
-            local_audio = f"temp_{state_key}_{post_id}.wav"
-            try:
-                ok_audio = generate_structured_audio(
-                    expanded_lines,
-                    local_audio,
-                    speed=SPEECH_SPEED,
-                    line_meta=line_meta,
-                )
-                if not ok_audio:
-                    raise RuntimeError("Empty audio output")
-            except Exception as e:
-                if os.path.exists(local_audio):
-                    try:
-                        os.remove(local_audio)
-                    except Exception:
-                        pass
-                fails = tts_failures.get(str(post_id), 0) + 1
-                tts_failures[str(post_id)] = fails
-                print(f"  TTS error on post #{post_id} (attempt {fails}/{MAX_TTS_RETRIES}): {e}")
-                if fails >= MAX_TTS_RETRIES:
-                    print(f"  Skipping stuck post #{post_id} after {MAX_TTS_RETRIES} failures.")
-                    ch_state["last_post_id"] = post_id
-                    seen_ids.add(post_id)
-                    tts_failures.pop(str(post_id), None)
-                    state_changed = True
-                    continue
-                else:
-                    break
-
-            try:
-                if upload_to_yemot(local_audio, extension, next_num):
-                    print(f"  Uploaded {next_num:03d}.wav (post #{post_id})")
-                    ch_state["next_file_num"] = next_num + 1
-                    ch_state["last_post_id"] = post_id
-                    seen_ids.add(post_id)
-                    recent_fps.append(post_fingerprint)
-                    if len(recent_fps) > 10:
-                        del recent_fps[:-10]
-                    tts_failures.pop(str(post_id), None)
-                    state_changed = True
-                else:
-                    print(f"  Upload failed for post #{post_id}")
-                    break
-            finally:
-                if os.path.exists(local_audio):
-                    try:
-                        os.remove(local_audio)
-                    except Exception:
-                        pass
-
-        ch_state["seen_post_ids"] = sorted(seen_ids)[-50:]
-        return state_changed
-
+        if not actions and not learned_changed:
+            return None
+        return {
+            "channel": channel_name,
+            "extension": extension,
+            "state_key": state_key,
+            "target_label": target_label,
+            "actions": actions,
+            "learned_changed": learned_changed,
+        }
     except Exception as e:
-        print(f"Error syncing {target_label}: {e}")
+        print(f"Error planning {target_label}: {e}")
+        return None
+
+
+def execute_channel_plan(plan, state, audio_batch):
+    """Upload pre-generated WAV files sequentially for a single channel and update state."""
+    extension = plan["extension"]
+    state_key = plan["state_key"]
+    target_label = plan["target_label"]
+    actions = plan["actions"]
+
+    ch_state = _ensure_channel_state(state, state_key)
+    seen_ids = set(ch_state.setdefault("seen_post_ids", []))
+    recent_fps = ch_state.setdefault("recent_fingerprints", [])
+    tts_failures = ch_state.setdefault("tts_failures", {})
+    state_changed = bool(plan.get("learned_changed"))
+
+    if actions:
+        print(f"Channel {target_label}: {len(actions)} new posts", flush=True)
+
+    for action in actions:
+        kind = action[0]
+        if kind == "skip":
+            _, post_id, reason = action
+            if post_id in seen_ids or post_id <= ch_state.get("last_post_id", 0):
+                continue
+            if reason:
+                print(f"  Skipping post #{post_id} ({reason})", flush=True)
+            ch_state["last_post_id"] = post_id
+            seen_ids.add(post_id)
+            state_changed = True
+            continue
+
+        _, post_id, prose_key, prose, post_fingerprint = action
+        if post_id in seen_ids or post_id <= ch_state.get("last_post_id", 0):
+            continue
+
+        wav_path, engine_label, tts_err = audio_batch.get(prose_key, (None, "", "Missing batch audio"))
+        if not wav_path or not os.path.exists(wav_path):
+            fails = tts_failures.get(str(post_id), 0) + 1
+            tts_failures[str(post_id)] = fails
+            print(f"  TTS error on post #{post_id} (attempt {fails}/{MAX_TTS_RETRIES}): {tts_err}", flush=True)
+            if fails >= MAX_TTS_RETRIES:
+                print(f"  Skipping stuck post #{post_id} after {MAX_TTS_RETRIES} failures.", flush=True)
+                ch_state["last_post_id"] = post_id
+                seen_ids.add(post_id)
+                tts_failures.pop(str(post_id), None)
+                state_changed = True
+                continue
+            else:
+                break
+
+        next_num = ch_state.get("next_file_num", 0)
+        if next_num >= ROLLOVER_THRESHOLD:
+            if not rollover_extension_safely(extension, ch_state):
+                break
+            next_num = ch_state.get("next_file_num", 0)
+
+        if upload_to_yemot(wav_path, extension, next_num):
+            print(
+                f"  Uploaded {next_num:03d}.wav (post #{post_id}) [{engine_label}, {len(prose)} chars, "
+                f"{os.path.getsize(wav_path)} bytes]",
+                flush=True,
+            )
+            ch_state["next_file_num"] = next_num + 1
+            ch_state["last_post_id"] = post_id
+            seen_ids.add(post_id)
+            recent_fps.append(post_fingerprint)
+            if len(recent_fps) > 10:
+                del recent_fps[:-10]
+            tts_failures.pop(str(post_id), None)
+            state_changed = True
+        else:
+            print(f"  Upload failed for post #{post_id}", flush=True)
+            break
+
+    ch_state["seen_post_ids"] = sorted(seen_ids)[-50:]
+    return state_changed
+
+
+def sync_channel(channel_name, extension, state_key, state, acronyms_db, prefetched=None):
+    """Standalone single-channel sync helper (backwards-compatible)."""
+    plan = plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, prefetched=prefetched)
+    if not plan:
         return False
+    unique_prose = {
+        act[2]: act[3]
+        for act in plan["actions"]
+        if act[0] == "upload"
+    }
+    audio_batch = prepare_audio_batch(unique_prose, speed=SPEECH_SPEED)
+    try:
+        return execute_channel_plan(plan, state, audio_batch)
+    finally:
+        for wav_p, _, _ in audio_batch.values():
+            if wav_p and os.path.exists(wav_p):
+                try:
+                    os.remove(wav_p)
+                except Exception:
+                    pass
 
 
 def main():
@@ -1954,15 +2248,19 @@ def main():
         print("Shabbat interval active. Skipping run.")
         return
 
+    t_run = time.time()
     acronyms_db = load_or_build_acronyms()
     state = load_state()
 
-    # Prefetch all unique Telegram channel HTML pages in parallel (keeps Yemot uploads strictly sequential)
+    # Phase 1: Prefetch all unique Telegram channel HTML pages in parallel
     fetched_pages = fetch_telegram_pages_parallel(
         [channel for channel, _ in CHANNEL_ENTRIES],
         max_workers=TELEGRAM_FETCH_WORKERS,
     )
 
+    # Phase 2a: Plan new posts across all 70 entries and deduplicate identical articles
+    plans = []
+    unique_prose_map = {}
     seen_channel_names = set()
     for channel, ext in CHANNEL_ENTRIES:
         if channel in seen_channel_names:
@@ -1971,7 +2269,7 @@ def main():
             state_key = channel
             seen_channel_names.add(channel)
 
-        changed = sync_channel(
+        plan = plan_channel_posts(
             channel,
             ext,
             state_key,
@@ -1979,8 +2277,34 @@ def main():
             acronyms_db,
             prefetched=fetched_pages.get(channel),
         )
-        if changed:
-            save_state(state)
+        if plan:
+            plans.append(plan)
+            for act in plan["actions"]:
+                if act[0] == "upload":
+                    unique_prose_map.setdefault(act[2], act[3])
+
+    if not plans:
+        print(f"No new posts across {len(CHANNEL_ENTRIES)} channels ({time.time() - t_run:.2f}s).", flush=True)
+        return
+
+    # Phase 2b: Synthesize & master all unique articles in parallel (with automatic gTTS fallback)
+    audio_batch = prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED)
+
+    # Phase 3: Upload prebuilt WAVs strictly sequentially to Yemot (respects Yemot account lock)
+    try:
+        for plan in plans:
+            changed = execute_channel_plan(plan, state, audio_batch)
+            if changed:
+                save_state(state)
+    finally:
+        for wav_p, _, _ in audio_batch.values():
+            if wav_p and os.path.exists(wav_p):
+                try:
+                    os.remove(wav_p)
+                except Exception:
+                    pass
+
+    print(f"Sync complete in {time.time() - t_run:.2f}s.", flush=True)
 
 
 if __name__ == "__main__":
