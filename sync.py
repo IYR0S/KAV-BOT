@@ -1642,60 +1642,107 @@ def _finalize_pcm_to_phone_wav(combined_pcm, output_file, pre_filter, temp_files
     return os.path.exists(output_file) and os.path.getsize(output_file) > 0
 
 
-def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=None):
-    global _EDGE_CONSECUTIVE_FAILURES
-
-    prose = merge_lines_to_prose(lines, line_meta=line_meta)
+def _render_original_phone_prose(prose, output_file, speed=SPEECH_SPEED):
+    """Original 2026-12-22 audio path; unique temp names for existing parallel batch."""
     if not prose or count_real_words(prose) == 0:
         return False
 
     prose = _truncate_prose(prose, max_chars=MAX_TTS_CHARS)
+    chunks = split_prose_for_tts(prose, limit=GTTS_CHUNK_MAX_CHARS)
+    if not chunks:
+        return False
+
     temp_files = []
     uid = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}"
-    has_rubberband, has_soxr = _get_ffmpeg_caps()
-    up48 = "aresample=48000:resampler=soxr" if has_soxr else "aresample=48000"
+    combined_pcm = array("h")
 
     try:
-        engine_label = ""
-        combined_pcm = None
-        pre_filter = ""
+        for chunk_i, (chunk_text, boundary_kind) in enumerate(chunks):
+            seg_file = f"temp_seg_{uid}_{chunk_i}.mp3"
+            temp_files.append(seg_file)
+            print(
+                f"  TTS chunk {chunk_i + 1}/{len(chunks)} ({len(chunk_text)} chars, next={boundary_kind})",
+                flush=True,
+            )
+            tts = gTTS(
+                text=chunk_text,
+                lang="iw",
+                tokenizer_func=lambda s: [s],
+                pre_processor_funcs=[],
+            )
+            tts.GOOGLE_TTS_MAX_CHARS = GTTS_API_MAX_CHARS
+            tts.save(seg_file)
+            if not os.path.isfile(seg_file) or os.path.getsize(seg_file) < 128:
+                raise RuntimeError(f"Google TTS returned an empty segment for chunk {chunk_i + 1}")
 
-        with _EDGE_STATE_LOCK:
-            use_edge = USE_EDGE_TTS and edge_tts is not None and _EDGE_CONSECUTIVE_FAILURES < EDGE_TTS_CIRCUIT_BREAKER_LIMIT
+            raw_pcm = decode_mp3_to_pcm24k(seg_file)
+            if boundary_kind == "word":
+                trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=14, keep_tail_ms=14)
+            else:
+                trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=18, keep_tail_ms=22)
+            combined_pcm.extend(trimmed_pcm)
 
-        if use_edge:
-            try:
-                print(f"  TTS Edge-TTS ({EDGE_TTS_VOICE} {EDGE_TTS_RATE}, {len(prose)} chars)...", flush=True)
-                combined_pcm = synthesize_edge_tts_pcm24k(prose, temp_files)
-                with _EDGE_STATE_LOCK:
-                    _EDGE_CONSECUTIVE_FAILURES = 0
-                engine_label = f"edge-tts:{EDGE_TTS_VOICE}"
-                pre_filter = _hila_pre_filter(up48)
-            except Exception as edge_err:
-                with _EDGE_STATE_LOCK:
-                    _EDGE_CONSECUTIVE_FAILURES += 1
-                    fail_cnt = _EDGE_CONSECUTIVE_FAILURES
-                print(
-                    f"  Edge-TTS failed ({fail_cnt}/{EDGE_TTS_CIRCUIT_BREAKER_LIMIT}): "
-                    f"{type(edge_err).__name__}: {edge_err}. Falling back to gTTS Pro...",
-                    flush=True,
-                )
-                combined_pcm = None
+            if chunk_i < len(chunks) - 1:
+                if boundary_kind == "sentence":
+                    pause_ms = SENTENCE_PAUSE_MS
+                elif boundary_kind == "comma":
+                    pause_ms = COMMA_PAUSE_MS
+                else:
+                    pause_ms = WORD_STITCH_MS
+                if pause_ms > 0:
+                    combined_pcm.extend([0] * int(PCM_SAMPLE_RATE * pause_ms / 1000))
 
-        if combined_pcm is None:
-            combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files, uid=uid)
-            if not combined_pcm:
-                return False
-            engine_label = f"gTTS-pro({n_chunks}ch,{'rubberband' if has_rubberband else 'atempo48k'})"
-            pre_filter = _gtts_pre_filter(up48, has_rubberband, speed)
+        if len(combined_pcm) < int(PCM_SAMPLE_RATE * 0.1):
+            raise RuntimeError("Combined PCM audio is unexpectedly short")
 
-        print("  Mastering broadcast-telephony 8kHz WAV...", flush=True)
-        ok = _finalize_pcm_to_phone_wav(combined_pcm, output_file, pre_filter, temp_files, uid)
+        raw_wav = f"temp_joined_{uid}.wav"
+        temp_files.append(raw_wav)
+        if sys.byteorder != "little":
+            combined_pcm.byteswap()
+        with wave.open(raw_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(PCM_SAMPLE_RATE)
+            wf.writeframes(combined_pcm.tobytes())
+
+        print("  Converting joined speech to phone WAV...", flush=True)
+        audio_filter = (
+            "afade=t=in:st=0:d=0.005,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
+            "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,"
+            "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
+            "aformat=sample_fmts=s16,asetpts=PTS-STARTPTS,apad=pad_len=200,"
+            f"atempo={speed},aformat=sample_fmts=s16,"
+            "highpass=f=240:p=2,lowpass=f=3450:p=2"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", raw_wav,
+                "-filter:a", audio_filter,
+                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=180,
+        )
+
+        with wave.open(output_file, "rb") as result:
+            params = result.getparams()
+            if (
+                params.nchannels != 1
+                or params.sampwidth != 2
+                or params.framerate != 8000
+                or params.nframes < 800
+            ):
+                raise RuntimeError("Generated WAV is incomplete or has an unexpected format")
+
+        soften_phone_audio(output_file)
         print(
-            f"  Audio ready [{engine_label}]: {len(prose)} chars, {os.path.getsize(output_file)} bytes",
+            f"  Audio ready: {len(chunks)} chunks, {len(prose)} chars, {os.path.getsize(output_file)} bytes",
             flush=True,
         )
-        return ok
+        return os.path.exists(output_file) and os.path.getsize(output_file) > 0
     finally:
         for tf in temp_files:
             if os.path.exists(tf):
@@ -1705,79 +1752,26 @@ def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=
                     pass
 
 
+def generate_structured_audio(lines, output_file, speed=SPEECH_SPEED, line_meta=None):
+    prose = merge_lines_to_prose(lines, line_meta=line_meta)
+    return _render_original_phone_prose(prose, output_file, speed=speed)
+
+
 def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
-    """Synthesize and master all unique new articles in parallel (gTTS Pro by default,
-    or Edge-TTS when USE_EDGE_TTS=True with automatic gTTS fallback).
-    Returns dict[key -> (wav_path, engine, err)]."""
+    """Preserve the existing deduplicated article batch; render each using the original voice."""
     if not unique_prose_map:
         return {}
 
-    has_rubberband, has_soxr = _get_ffmpeg_caps()
-    up48 = "aresample=48000:resampler=soxr" if has_soxr else "aresample=48000"
-
     t0 = time.time()
-    use_edge = USE_EDGE_TTS and edge_tts is not None
-    edge_results = {}
-    if use_edge:
-        total_parts = sum(len(split_prose_sentences_for_parallel(txt)) for txt in unique_prose_map.values())
-        print(
-            f"Batch TTS: synthesizing {len(unique_prose_map)} unique article(s) "
-            f"({total_parts} Edge-TTS stream(s), concurrency={EDGE_TTS_CONCURRENCY})...",
-            flush=True,
-        )
-        edge_results = asyncio.run(
-            synthesize_edge_batch_async(unique_prose_map, concurrency=EDGE_TTS_CONCURRENCY)
-        )
-        ok_edge = sum(1 for parts, _ in edge_results.values() if parts)
-        print(
-            f"Batch Edge-TTS done in {time.time() - t0:.2f}s ({ok_edge}/{len(unique_prose_map)} succeeded)",
-            flush=True,
-        )
-    else:
-        print(
-            f"Batch TTS: synthesizing {len(unique_prose_map)} unique article(s) "
-            f"with gTTS Pro (concurrency={AUDIO_MASTER_WORKERS})...",
-            flush=True,
-        )
+    print(f"Batch TTS: {len(unique_prose_map)} unique article(s), original gTTS telephone filters", flush=True)
 
     def _master_one(key, prose):
-        temp_files = []
         uid = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:6]}"
         out_wav = f"temp_batch_{key[:12]}_{uid}.wav"
         try:
-            mp3_parts, edge_err = edge_results.get(key, (None, None))
-            combined_pcm = None
-            pre_filter = ""
-            engine_label = ""
-
-            if mp3_parts:
-                try:
-                    combined_pcm = assemble_edge_parts_pcm24k(mp3_parts)
-                    engine_label = f"edge-tts:{EDGE_TTS_VOICE}"
-                    pre_filter = _hila_pre_filter(up48)
-                except Exception as dec_err:
-                    print(
-                        f"  Edge-TTS decode warning ({key[:8]}): {dec_err}; falling back to gTTS Pro...",
-                        flush=True,
-                    )
-                    combined_pcm = None
-            elif use_edge and edge_err:
-                print(
-                    f"  Edge-TTS failed ({key[:8]}): {edge_err}. Falling back to gTTS Pro...",
-                    flush=True,
-                )
-
-            if combined_pcm is None:
-                combined_pcm, n_chunks = synthesize_gtts_pcm24k(prose, temp_files, uid=uid)
-                if not combined_pcm:
-                    raise RuntimeError("Empty gTTS output")
-                engine_label = f"gTTS-pro({n_chunks}ch,{'rubberband' if has_rubberband else 'atempo48k'})"
-                pre_filter = _gtts_pre_filter(up48, has_rubberband, speed)
-
-            ok = _finalize_pcm_to_phone_wav(combined_pcm, out_wav, pre_filter, temp_files, uid)
-            if not ok:
+            if not _render_original_phone_prose(prose, out_wav, speed=speed):
                 raise RuntimeError("Empty audio output")
-            return key, (out_wav, engine_label, None)
+            return key, (out_wav, "gTTS-original-8k", None)
         except Exception as e:
             if os.path.exists(out_wav):
                 try:
@@ -1785,15 +1779,7 @@ def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
                 except Exception:
                     pass
             return key, (None, "", f"{type(e).__name__}: {e}")
-        finally:
-            for tf in temp_files:
-                if os.path.exists(tf):
-                    try:
-                        os.remove(tf)
-                    except Exception:
-                        pass
 
-    t_m = time.time()
     workers = max(1, min(AUDIO_MASTER_WORKERS, len(unique_prose_map)))
     final_map = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
@@ -1804,7 +1790,7 @@ def prepare_audio_batch(unique_prose_map, speed=SPEECH_SPEED):
 
     ok_total = sum(1 for wav_p, _, _ in final_map.values() if wav_p)
     print(
-        f"Batch mastering done in {time.time() - t_m:.2f}s | total audio prep {time.time() - t0:.2f}s "
+        f"Batch mastering done | total audio prep {time.time() - t0:.2f}s "
         f"({ok_total}/{len(unique_prose_map)} ready)",
         flush=True,
     )
