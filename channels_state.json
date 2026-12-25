@@ -1403,7 +1403,7 @@
     "pending_posts": []
   },
   "barcamaniail": {
-    "last_post_id": 169418,
+    "last_post_id": 169419,
     "next_file_num": 264,
     "learned_endings": [],
     "recent_endings": [
@@ -1437,7 +1437,6 @@
       "6 עבירות שביצע ציון 7 3"
     ],
     "seen_post_ids": [
-      169362,
       169363,
       169364,
       169365,
@@ -1486,7 +1485,8 @@
       169415,
       169416,
       169417,
-      169418
+      169418,
+      169419
     ],
     "recent_fingerprints": [
       "פיקה לא שוכח",
