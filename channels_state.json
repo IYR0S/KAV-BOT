@@ -3845,12 +3845,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 124996,
-    "tts_retry_after": {},
-    "history_ready_before": 124997,
-    "history_ready_high": 124996,
-    "history_ready_expected": [
-      124996
-    ]
+    "tts_retry_after": {}
   },
   "bengoldfriend_n12": {
     "last_post_id": 6097,
