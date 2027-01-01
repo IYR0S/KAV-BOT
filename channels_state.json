@@ -2634,12 +2634,6 @@
       "שבת שלום לכולם"
     ],
     "pending_posts": [],
-    "history_ready_before": 43749,
-    "history_ready_high": 43748,
-    "history_ready_expected": [
-      43747,
-      43748
-    ],
     "last_learning_post_id": 43748,
     "tts_retry_after": {}
   },
