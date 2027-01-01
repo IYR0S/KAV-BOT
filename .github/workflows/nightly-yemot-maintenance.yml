@@ -73,7 +73,12 @@ jobs:
           PATHS: ${{ inputs.paths || '' }}
           DELETE_RANGES: ${{ inputs.delete_ranges || '' }}
           DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
-        run: python3 -u .github/scripts/yemot_nightly_rollover.py
+        run: |
+          if ! python3 -c 'import json,sys; s=json.load(open("channels_state.json")); assert isinstance(s,dict); sys.exit(1 if any(isinstance(v,dict) and v.get("pending_publication") for v in s.values()) else 0)'; then
+            echo "Maintenance deferred: unresolved Telegram publication reservation"
+            exit 0
+          fi
+          python3 -u .github/scripts/yemot_nightly_rollover.py
 
       - name: Commit updated state if changed
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}

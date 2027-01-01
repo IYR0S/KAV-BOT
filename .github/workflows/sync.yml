@@ -41,8 +41,14 @@ jobs:
       - name: Install dependencies
         run: pip install -q gTTS requests beautifulsoup4 tzdata 'numpy>=1.26,<3' 'scipy>=1.11,<2'
 
+      - name: Configure durable publication checkpoints
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+
       - name: Run sync script
         env:
+          KAV_DURABLE_CLAIMS: '1'
           NAME: ${{ secrets.NAME }}
           PASS: ${{ secrets.PASS }}
         run: python sync.py
@@ -56,7 +62,12 @@ jobs:
           KEEP_RECENT: '200'
           RENUMBER_THRESHOLD: '700'
           BATCH_SIZE: '30'
-        run: python3 -u .github/scripts/yemot_nightly_rollover.py
+        run: |
+          if ! python3 -c 'import json,sys; s=json.load(open("channels_state.json")); assert isinstance(s,dict); sys.exit(1 if any(isinstance(v,dict) and v.get("pending_publication") for v in s.values()) else 0)'; then
+            echo "Maintenance deferred: unresolved Telegram publication reservation"
+            exit 0
+          fi
+          python3 -u .github/scripts/yemot_nightly_rollover.py
 
       - name: Save state
         if: ${{ !cancelled() }}

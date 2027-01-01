@@ -566,20 +566,126 @@ def expand_acronyms(text, acronyms_db):
 
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-    return {}
+    if not os.path.exists(STATE_FILE):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            raise RuntimeError("Missing persistent Telegram state; refusing bootstrap replay")
+        return {}
+    with open(STATE_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid Telegram state; refusing bootstrap replay")
+    return data
 
 
 def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+    import tempfile
+    directory = os.path.dirname(os.path.abspath(STATE_FILE))
+    fd, temp_path = tempfile.mkstemp(prefix=".kav-state-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, STATE_FILE)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def checkpoint_publication(state):
+    """Commit the reservation before upload; never rebase a contested claim."""
+    save_state(state)
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    if os.environ.get("KAV_DURABLE_CLAIMS") != "1":
+        raise RuntimeError("Durable Telegram publication checkpoint is not configured")
+    subprocess.run(["git", "add", "--", STATE_FILE], check=True, timeout=30)
+    changed = subprocess.run(["git", "diff", "--cached", "--quiet"], timeout=30).returncode
+    if changed == 1:
+        subprocess.run(["git", "commit", "-m", "Checkpoint exact Telegram publication [skip ci]"], check=True, timeout=30)
+        subprocess.run(["git", "push", "origin", "HEAD:main"], check=True, timeout=90)
+    elif changed != 0:
+        raise RuntimeError("Could not check persistent Telegram publication state")
+
+
+def parse_source_post(value, channel_name):
+    match = re.fullmatch(r"([A-Za-z0-9_]+)/(\d+)", str(value or ""))
+    if not match or match.group(1).casefold() != channel_name.casefold():
+        return None
+    post_id = int(match.group(2))
+    return post_id if post_id > 0 else None
+
+
+def _wav_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for buf in iter(lambda: source.read(65536), b""):
+            digest.update(buf)
+    return digest.hexdigest()
+
+
+def _reserved_audio_matches(extension, reservation):
+    """Check only a previously reserved, owner-generated speech WAV, bounded by saved size."""
+    try:
+        expected_size = int(reservation["size"])
+        if not 44 <= expected_size <= 16 * 1024 * 1024:
+            return False
+        filename = f"{int(reservation['slot']):03d}.wav"
+        with SESSION.get("https://www.call2all.co.il/ym/api/DownloadFile",
+                         params={"token": f"{PHONE_NUMBER}:{PASSWORD}", "path": f"ivr2:{extension}/{filename}"},
+                         stream=True, timeout=(6, 30), allow_redirects=False) as response:
+            if response.status_code != 200:
+                return False
+            digest, count = hashlib.sha256(), 0
+            for buf in response.iter_content(65536):
+                count += len(buf)
+                if count > expected_size:
+                    return False
+                digest.update(buf)
+            return count == expected_size and digest.hexdigest() == reservation["sha256"]
+    except Exception:
+        return False
+
+
+def _finish_publication(state, ch_state, post_id, slot):
+    seen = set(ch_state.get("seen_post_ids", []))
+    seen.add(post_id)
+    ch_state["seen_post_ids"] = sorted(seen)[-50:]
+    ch_state["last_post_id"] = max(ch_state.get("last_post_id", 0), post_id)
+    ch_state["next_file_num"] = slot + 1
+    ch_state.setdefault("tts_failures", {}).pop(str(post_id), None)
+    ch_state.pop("pending_publication", None)
+    checkpoint_publication(state)
+
+
+def _resolve_reservation(state, ch_state, channel, extension):
+    """Reconcile crash/timeout, never blindly upload to a second file slot."""
+    p = ch_state.get("pending_publication")
+    if not p:
+        return "none"
+    if p.get("channel") != channel.casefold() or p.get("extension") != extension:
+        print("  Publication reservation route mismatch; stopped.", flush=True)
+        return "blocked"
+    slot, post_id = int(p["slot"]), int(p["post_id"])
+    listing = get_yemot_dir_files(extension)
+    if listing is None:
+        return "blocked"
+    if any(num == slot for num, _ in listing):
+        if _reserved_audio_matches(extension, p):
+            _finish_publication(state, ch_state, post_id, slot)
+            print(f"  Reconciled already uploaded post #{post_id}", flush=True)
+            return "confirmed"
+        print(f"  Reserved slot {slot:03d} contains audio with unverified identity; not overwritten or republished.", flush=True)
+        return "blocked"
+    # If directory structure changed since the reservation, an independent tool
+    # might have renumbered/deleted the original file. Fail closed, no duplicate.
+    if [list(x) for x in listing] != p.get("directory"):
+        print(f"  Reserved slot {slot:03d} missing after directory change; no blind retry.", flush=True)
+        return "blocked"
+    # Let a timed-out server upload settle before retrying even the same slot.
+    if time.time() - float(p.get("attempt_epoch", 0)) < 60:
+        return "blocked"
+    return "retry"
 
 
 def strip_emojis_and_symbols(text):
@@ -1820,7 +1926,7 @@ def get_yemot_dir_files(extension):
         numbered.sort(key=lambda x: x[0])
         return numbered
     except Exception as e:
-        print(f"  GetIVR2Dir error on {extension}: {e}")
+        print(f"  GetIVR2Dir error on {extension}: {type(e).__name__}")
         return None
 
 
@@ -1931,7 +2037,7 @@ def upload_to_yemot(local_file, extension, file_num):
             )
         return resp.json().get("responseStatus") == "OK"
     except Exception as e:
-        print(f"  Upload error on {extension}/{yemot_filename}: {e}")
+        print(f"  Upload error on {extension}/{yemot_filename}: {type(e).__name__}")
         return False
 
 
@@ -2016,7 +2122,6 @@ def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, p
     without running TTS or Yemot I/O yet so all audio can be synthesized in parallel."""
     ch_state = _ensure_channel_state(state, state_key)
     seen_ids = set(ch_state.setdefault("seen_post_ids", []))
-    rolling_fps = list(ch_state.setdefault("recent_fingerprints", []))
     target_label = f"{channel_name} ({extension})"
 
     try:
@@ -2045,9 +2150,8 @@ def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, p
             msg_div = w.find("div", class_="tgme_widget_message")
             if not msg_div or not msg_div.get("data-post"):
                 continue
-            try:
-                post_id = int(msg_div["data-post"].split("/")[-1])
-            except Exception:
+            post_id = parse_source_post(msg_div["data-post"], channel_name)
+            if post_id is None:
                 continue
             text_div = w.find("div", class_="tgme_widget_message_text")
             if not text_div:
@@ -2068,10 +2172,12 @@ def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, p
             return None
 
         actions = []
+        planned_ids = set()
         learned_changed = False
         for post_id, wrap_div, text_div in new_posts:
-            if post_id in seen_ids or post_id <= last_post_id:
+            if post_id in seen_ids or post_id <= last_post_id or post_id in planned_ids:
                 continue
+            planned_ids.add(post_id)
 
             if has_inline_button(wrap_div):
                 actions.append(("skip", post_id, "inline Telegram button detected"))
@@ -2105,10 +2211,6 @@ def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, p
                 continue
 
             post_fingerprint = normalize_for_compare(" ".join(lines))
-            if is_similar_to_recent(post_fingerprint, rolling_fps):
-                actions.append(("skip", post_id, "edited/duplicate content detected"))
-                continue
-
             expanded_lines = [expand_acronyms(ln, acronyms_db) for ln in lines]
             prose = merge_lines_to_prose(expanded_lines, line_meta=line_meta)
             if not prose or count_real_words(prose) == 0:
@@ -2117,9 +2219,6 @@ def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, p
 
             prose = _truncate_prose(prose, max_chars=MAX_TTS_CHARS)
             prose_key = hashlib.sha256(prose.encode("utf-8")).hexdigest()[:16]
-            rolling_fps.append(post_fingerprint)
-            if len(rolling_fps) > 10:
-                del rolling_fps[:-10]
             actions.append(("upload", post_id, prose_key, prose, post_fingerprint))
 
         if not actions and not learned_changed:
@@ -2146,15 +2245,28 @@ def execute_channel_plan(plan, state, audio_batch):
 
     ch_state = _ensure_channel_state(state, state_key)
     seen_ids = set(ch_state.setdefault("seen_post_ids", []))
-    recent_fps = ch_state.setdefault("recent_fingerprints", [])
     tts_failures = ch_state.setdefault("tts_failures", {})
     state_changed = bool(plan.get("learned_changed"))
 
     if actions:
         print(f"Channel {target_label}: {len(actions)} new posts", flush=True)
 
+    result = _resolve_reservation(state, ch_state, plan["channel"], extension)
+    if result == "blocked":
+        return state_changed
+    if result == "confirmed":
+        seen_ids = set(ch_state.get("seen_post_ids", []))
+        state_changed = True
+
     for action in actions:
         kind = action[0]
+        pending = ch_state.get("pending_publication")
+        if pending and action[1] != int(pending["post_id"]):
+            print("  Waiting for the exact reserved Telegram post; later posts not advanced.", flush=True)
+            break
+        if pending and kind == "skip":
+            print("  Reserved post is now filtered or edited; no automatic resend.", flush=True)
+            break
         if kind == "skip":
             _, post_id, reason = action
             if post_id in seen_ids or post_id <= ch_state.get("last_post_id", 0):
@@ -2172,6 +2284,9 @@ def execute_channel_plan(plan, state, audio_batch):
 
         wav_path, engine_label, tts_err = audio_batch.get(prose_key, (None, "", "Missing batch audio"))
         if not wav_path or not os.path.exists(wav_path):
+            if pending:
+                print(f"  Reserved post #{post_id} still needs audio; retaining reservation.", flush=True)
+                break
             fails = tts_failures.get(str(post_id), 0) + 1
             tts_failures[str(post_id)] = fails
             print(f"  TTS error on post #{post_id} (attempt {fails}/{MAX_TTS_RETRIES}): {tts_err}", flush=True)
@@ -2185,25 +2300,36 @@ def execute_channel_plan(plan, state, audio_batch):
             else:
                 break
 
-        next_num = ch_state.get("next_file_num", 0)
-        if next_num >= ROLLOVER_THRESHOLD:
-            if not rollover_extension_safely(extension, ch_state):
+        if pending:
+            next_num = int(pending["slot"])
+            directory = pending["directory"]
+        else:
+            listing = get_yemot_dir_files(extension)
+            if listing is None:
                 break
-            next_num = ch_state.get("next_file_num", 0)
-
+            next_num = listing[-1][0] + 1 if listing else 0
+            if next_num >= ROLLOVER_THRESHOLD:
+                if not rollover_extension_safely(extension, ch_state):
+                    break
+                listing = get_yemot_dir_files(extension)
+                if listing is None:
+                    break
+                next_num = listing[-1][0] + 1 if listing else 0
+                if next_num >= ROLLOVER_THRESHOLD:
+                    break
+            directory = [list(x) for x in listing]
+        ch_state["pending_publication"] = {"channel": plan["channel"].casefold(), "extension": extension,
+            "post_id": post_id, "slot": next_num, "size": os.path.getsize(wav_path),
+            "sha256": _wav_digest(wav_path), "directory": directory, "attempt_epoch": time.time()}
+        checkpoint_publication(state)  # No upload may start until durable claim.
         if upload_to_yemot(wav_path, extension, next_num):
             print(
                 f"  Uploaded {next_num:03d}.wav (post #{post_id}) [{engine_label}, {len(prose)} chars, "
                 f"{os.path.getsize(wav_path)} bytes]",
                 flush=True,
             )
-            ch_state["next_file_num"] = next_num + 1
-            ch_state["last_post_id"] = post_id
+            _finish_publication(state, ch_state, post_id, next_num)
             seen_ids.add(post_id)
-            recent_fps.append(post_fingerprint)
-            if len(recent_fps) > 10:
-                del recent_fps[:-10]
-            tts_failures.pop(str(post_id), None)
             state_changed = True
         else:
             print(f"  Upload failed for post #{post_id}", flush=True)
@@ -2246,6 +2372,12 @@ def main():
     t_run = time.time()
     acronyms_db = load_or_build_acronyms()
     state = load_state()
+    seen_routes = set()
+    for channel, ext in CHANNEL_ENTRIES:
+        key = f"{channel}__{ext.replace('/', '_')}" if channel in seen_routes else channel
+        seen_routes.add(channel)
+        if key in state and isinstance(state[key], dict) and state[key].get("pending_publication"):
+            _resolve_reservation(state, state[key], channel, ext)
 
     # Phase 1: Prefetch all unique Telegram channel HTML pages in parallel
     fetched_pages = fetch_telegram_pages_parallel(
