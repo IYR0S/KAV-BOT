@@ -7106,14 +7106,7 @@
       "שמי החבל הכורדי צפון עיראק"
     ],
     "last_learning_post_id": 127981,
-    "tts_retry_after": {},
-    "history_ready_before": 127982,
-    "history_ready_high": 127981,
-    "history_ready_expected": [
-      127979,
-      127980,
-      127981
-    ]
+    "tts_retry_after": {}
   },
   "la_masiafcb": {
     "last_post_id": 24218,
