@@ -8226,12 +8226,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 12927,
-    "tts_retry_after": {},
-    "history_ready_before": 12928,
-    "history_ready_high": 12927,
-    "history_ready_expected": [
-      12927
-    ]
+    "tts_retry_after": {}
   },
   "TechIL": {
     "last_post_id": 262894,
