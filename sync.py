@@ -41,7 +41,6 @@ SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
 ROLLOVER_THRESHOLD = 950
 KEEP_RECENT_FILES = 200
-MAX_TTS_CHARS = 2500
 MAX_TTS_RETRIES = 3
 
 ENDING_WINDOW_SIZE = 20
@@ -1201,19 +1200,6 @@ def merge_lines_to_prose(lines, line_meta=None):
     return prose
 
 
-def _truncate_prose(prose, max_chars=MAX_TTS_CHARS):
-    if len(prose) <= max_chars:
-        return prose
-    window = prose[:max_chars]
-    for pattern in (r'[.!?](?=\s|$)', r',(?=\s)'):
-        matches = list(re.finditer(pattern, window))
-        if matches and matches[-1].end() >= max_chars // 2:
-            cut_text = window[:matches[-1].end()].rstrip(", ")
-            return cut_text if cut_text[-1] in ".?!" else cut_text + "."
-    cut_text = window.rsplit(" ", 1)[0].rstrip(", ")
-    return (cut_text + ".") if cut_text else prose[:max_chars]
-
-
 def split_prose_for_tts(text, limit=GTTS_CHUNK_MAX_CHARS):
     """Split prose into chunks <= limit (safe under Google TTS's true 200-char single-request cap),
     preferring sentence boundaries, then commas, and only splitting on spaces if a single
@@ -1753,7 +1739,7 @@ def _render_original_phone_prose(prose, output_file, speed=SPEECH_SPEED):
     if not prose or count_real_words(prose) == 0:
         return False
 
-    prose = _truncate_prose(prose, max_chars=MAX_TTS_CHARS)
+    # Keep the entire cleaned Telegram post, including text expanded by acronym normalization.
     chunks = split_prose_for_tts(prose, limit=GTTS_CHUNK_MAX_CHARS)
     if not chunks:
         return False
@@ -1782,6 +1768,8 @@ def _render_original_phone_prose(prose, output_file, speed=SPEECH_SPEED):
                 raise RuntimeError(f"Google TTS returned an empty segment for chunk {chunk_i + 1}")
 
             raw_pcm = decode_mp3_to_pcm24k(seg_file)
+            if not raw_pcm or not any(raw_pcm):
+                raise RuntimeError(f"Google TTS returned no speech PCM for chunk {chunk_i + 1}")
             if boundary_kind == "word":
                 trimmed_pcm = trim_pcm_edges(raw_pcm, keep_head_ms=14, keep_tail_ms=14)
             else:
@@ -2217,7 +2205,7 @@ def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, p
                 actions.append(("skip", post_id, None))
                 continue
 
-            prose = _truncate_prose(prose, max_chars=MAX_TTS_CHARS)
+            # Hash and render the complete cleaned post; only per-request TTS chunks are bounded.
             prose_key = hashlib.sha256(prose.encode("utf-8")).hexdigest()[:16]
             actions.append(("upload", post_id, prose_key, prose, post_fingerprint))
 
