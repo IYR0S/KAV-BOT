@@ -8601,12 +8601,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 4763,
-    "tts_retry_after": {},
-    "history_ready_before": 4764,
-    "history_ready_high": 4763,
-    "history_ready_expected": [
-      4763
-    ]
+    "tts_retry_after": {}
   },
   "RoyGsystem": {
     "last_post_id": 3903,
