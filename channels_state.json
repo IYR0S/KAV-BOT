@@ -1581,12 +1581,7 @@
       "לבה"
     ],
     "last_learning_post_id": 169696,
-    "tts_retry_after": {},
-    "history_ready_before": 169697,
-    "history_ready_high": 169696,
-    "history_ready_expected": [
-      169696
-    ]
+    "tts_retry_after": {}
   },
   "BarcaOnlineChannel": {
     "last_post_id": 123979,
@@ -1861,7 +1856,7 @@
     "tts_retry_after": {}
   },
   "madrid_behind": {
-    "last_post_id": 20503,
+    "last_post_id": 20504,
     "next_file_num": 138,
     "learned_endings": [
       "אוסאסונה בברנבאו",
@@ -1881,7 +1876,6 @@
       "השני ששימש כסגנו של לאפורטה לענייני כספים בתקופת התשלומים לנגריירה הוא כיום מנכ ל מנצ סטר סיטי שלפי הטקסט הורשע ב־114 עבירות פיננסיות"
     ],
     "seen_post_ids": [
-      20445,
       20446,
       20447,
       20448,
@@ -1930,7 +1924,8 @@
       20498,
       20499,
       20500,
-      20503
+      20503,
+      20504
     ],
     "recent_fingerprints": [
       "פבריציו רומאנו ריאל מדריד השלימה את החתמתו של ג יי ג יי גבריאל here we go הושג הסכם גם בין ריאל מדריד למנצ סטר יונייטד בנוגע לדמי ההעברה לא יינקטו צעדים משפטיים והכל הוסדר בין המועדונים ג יי ג יי כבר חתם על חוזהו ויהפוך לשחקן ריאל מדריד החל מ 1 בינואר כפי שתוכנן",
@@ -1987,12 +1982,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 20503,
-    "tts_retry_after": {},
-    "history_ready_before": 20505,
-    "history_ready_high": 20504,
-    "history_ready_expected": [
-      20504
-    ]
+    "tts_retry_after": {}
   },
   "realmadrid_il": {
     "last_post_id": 75286,
