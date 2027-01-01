@@ -2138,12 +2138,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 75290,
-    "tts_retry_after": {},
-    "history_ready_before": 75291,
-    "history_ready_high": 75290,
-    "history_ready_expected": [
-      75290
-    ]
+    "tts_retry_after": {}
   },
   "madridismoISR": {
     "last_post_id": 47695,
@@ -5459,7 +5454,94 @@
     "history_ready_expected": [
       2578
     ],
-    "last_learning_post_id": 2578
+    "last_learning_post_id": 2578,
+    "pending_publication": {
+      "channel": "checkpointheb",
+      "extension": "2/4/3",
+      "post_id": 2578,
+      "slot": 19,
+      "size": 450610,
+      "sha256": "c9511edcc0b8752a7d550c337275c394d3423af43a3c4428310e2d04304bc5d0",
+      "directory": [
+        [
+          0,
+          "000.wav"
+        ],
+        [
+          1,
+          "001.wav"
+        ],
+        [
+          2,
+          "002.wav"
+        ],
+        [
+          3,
+          "003.wav"
+        ],
+        [
+          4,
+          "004.wav"
+        ],
+        [
+          5,
+          "005.wav"
+        ],
+        [
+          6,
+          "006.wav"
+        ],
+        [
+          7,
+          "007.wav"
+        ],
+        [
+          8,
+          "008.wav"
+        ],
+        [
+          9,
+          "009.wav"
+        ],
+        [
+          10,
+          "010.wav"
+        ],
+        [
+          11,
+          "011.wav"
+        ],
+        [
+          12,
+          "012.wav"
+        ],
+        [
+          13,
+          "013.wav"
+        ],
+        [
+          14,
+          "014.wav"
+        ],
+        [
+          15,
+          "015.wav"
+        ],
+        [
+          16,
+          "016.wav"
+        ],
+        [
+          17,
+          "017.wav"
+        ],
+        [
+          18,
+          "018.wav"
+        ]
+      ],
+      "attempt_epoch": 1798836991.411398
+    }
   },
   "N12_news_Israel": {
     "last_post_id": 54200,
