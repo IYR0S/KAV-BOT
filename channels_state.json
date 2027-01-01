@@ -9427,7 +9427,6 @@
     "last_post_id": 169148,
     "next_file_num": 691,
     "seen_post_ids": [
-      169098,
       169099,
       169100,
       169101,
@@ -9476,6 +9475,7 @@
       169144,
       169145,
       169146,
+      169147,
       169148
     ],
     "recent_fingerprints": [
@@ -9560,12 +9560,6 @@
       "בני יהודה עולה ל 0 1 מוצדק על הפועל עכו מפנדל של גולן בני דקה 41"
     ],
     "tts_failures": {},
-    "history_ready_before": 169149,
-    "history_ready_high": 169148,
-    "history_ready_expected": [
-      169147,
-      169148
-    ],
     "last_learning_post_id": 169148,
     "tts_retry_after": {}
   },
