@@ -9060,18 +9060,12 @@
     ],
     "tts_failures": {},
     "last_learning_post_id": 169248,
-    "tts_retry_after": {},
-    "history_ready_before": 169249,
-    "history_ready_high": 169248,
-    "history_ready_expected": [
-      169248
-    ]
+    "tts_retry_after": {}
   },
   "SportiyaNews__2_2_0": {
-    "last_post_id": 169247,
+    "last_post_id": 169248,
     "next_file_num": 719,
     "seen_post_ids": [
-      169198,
       169199,
       169200,
       169201,
@@ -9120,7 +9114,8 @@
       169244,
       169245,
       169246,
-      169247
+      169247,
+      169248
     ],
     "recent_fingerprints": [
       "אבישי סלע שבעה חודשים לאחר שקרע את הרצועה הצולבת מגן מכבי חיפה ינון פיינגזיכט חוזר להתאמן פיינגזיכט מתאמן בשלב זה בנפרד מחבריו לקבוצה ובמועדון מעריכים כי בחודש מרץ הוא יוכל להיות חלק מהסגל של רן בן שמעון",
@@ -9167,12 +9162,7 @@
     ],
     "tts_failures": {},
     "last_learning_post_id": 169247,
-    "tts_retry_after": {},
-    "history_ready_before": 169249,
-    "history_ready_high": 169248,
-    "history_ready_expected": [
-      169248
-    ]
+    "tts_retry_after": {}
   },
   "__sync_health__": {
     "cooldown_until": 1798141886.5771475,
