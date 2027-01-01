@@ -7368,12 +7368,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 95977,
-    "tts_retry_after": {},
-    "history_ready_before": 95978,
-    "history_ready_high": 95977,
-    "history_ready_expected": [
-      95977
-    ]
+    "tts_retry_after": {}
   },
   "OvadiaTubul": {
     "last_post_id": 26188,
