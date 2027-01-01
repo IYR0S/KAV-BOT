@@ -9162,13 +9162,7 @@
     ],
     "tts_failures": {},
     "last_learning_post_id": 282516,
-    "tts_retry_after": {},
-    "history_ready_before": 282517,
-    "history_ready_high": 282516,
-    "history_ready_expected": [
-      282515,
-      282516
-    ]
+    "tts_retry_after": {}
   },
   "SportiyaNews": {
     "last_post_id": 169186,
