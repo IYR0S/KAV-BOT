@@ -6109,12 +6109,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 10682,
-    "tts_retry_after": {},
-    "history_ready_before": 10683,
-    "history_ready_high": 10682,
-    "history_ready_expected": [
-      10682
-    ]
+    "tts_retry_after": {}
   },
   "yosiyehoshua": {
     "last_post_id": 5063,
