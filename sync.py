@@ -41,7 +41,9 @@ SHABBAT_INTERVAL_SECONDS = 5 * 3600
 
 ROLLOVER_THRESHOLD = 950
 KEEP_RECENT_FILES = 200
-MAX_TTS_RETRIES = 3
+MAX_TTS_RETRIES = 3  # Escalated retry warning, never discard a real post.
+MAX_HISTORY_PAGES_PER_RUN = 5
+MAX_POSTS_PER_ROUTE_RUN = 20
 
 ENDING_WINDOW_SIZE = 20
 ENDING_LEARN_THRESHOLD = 5
@@ -653,7 +655,20 @@ def _finish_publication(state, ch_state, post_id, slot):
     ch_state["last_post_id"] = max(ch_state.get("last_post_id", 0), post_id)
     ch_state["next_file_num"] = slot + 1
     ch_state.setdefault("tts_failures", {}).pop(str(post_id), None)
+    ch_state.setdefault("tts_retry_after", {}).pop(str(post_id), None)
     ch_state.pop("pending_publication", None)
+    checkpoint_publication(state)
+
+
+def _note_verification_failure(state, reservation):
+    tries = int(reservation.get("verification_attempts", 0)) + 1
+    reservation["verification_attempts"] = tries
+    # Rare provider failures are checked at most hourly after five attempts,
+    # without creating another upload or advancing the exact source identity.
+    delay = min(900, 60 * 2 ** min(tries - 1, 4)) if tries < 5 else 3600
+    reservation["verification_retry_after"] = time.time() + delay
+    if tries >= 5:
+        print(f"  Exact file verification requires review for post #{reservation['post_id']}; no resend.", flush=True)
     checkpoint_publication(state)
 
 
@@ -666,6 +681,8 @@ def _resolve_reservation(state, ch_state, channel, extension):
         print("  Publication reservation route mismatch; stopped.", flush=True)
         return "blocked"
     slot, post_id = int(p["slot"]), int(p["post_id"])
+    if time.time() < float(p.get("verification_retry_after", 0)):
+        return "blocked"
     listing = get_yemot_dir_files(extension)
     if listing is None:
         return "blocked"
@@ -675,6 +692,11 @@ def _resolve_reservation(state, ch_state, channel, extension):
             print(f"  Reconciled already uploaded post #{post_id}", flush=True)
             return "confirmed"
         print(f"  Reserved slot {slot:03d} contains audio with unverified identity; not overwritten or republished.", flush=True)
+        _note_verification_failure(state, p)
+        return "blocked"
+    if p.get("upload_acknowledged"):
+        print(f"  Acknowledged post #{post_id} not yet visible in the directory; no resend.", flush=True)
+        _note_verification_failure(state, p)
         return "blocked"
     # If directory structure changed since the reservation, an independent tool
     # might have renumbered/deleted the original file. Fail closed, no duplicate.
@@ -843,16 +865,18 @@ def extract_clean_lines_from_html(msg_text_div, channel_name=None, extension=Non
 
 
 def is_valid_learnable_ending(norm_text):
-    if not norm_text:
-        return False
-    if norm_text in GENERIC_SAFE_PHRASES:
+    if not norm_text or norm_text in GENERIC_SAFE_PHRASES:
         return False
     words = norm_text.split()
-    if len(words) < 2:
+    if not 2 <= len(words) <= 14 or len(norm_text) < 7:
         return False
-    if len(norm_text) < 7:
-        return False
-    return True
+    if norm_text in {normalize_for_compare(sig) for sig in CHANNEL_SIGNATURES}:
+        return True
+    # Repetition alone is not evidence of a signature. Limit adaptive cleanup
+    # to recognizable footer calls-to-action, never arbitrary article endings.
+    prefixes = ("הצטרפו לערוץ", "להצטרפות לערוץ", "לכל העדכונים", "לעדכונים נוספים",
+                "לכתבה המלאה", "לקריאה נוספת", "לצפייה בכתבה", "עקבו אחרינו")
+    return any(norm_text == p or norm_text.startswith(p + " ") for p in prefixes)
 
 
 def longest_common_word_suffix(texts):
@@ -884,7 +908,9 @@ def strip_inline_suffix_from_line(line, suffix_norm):
     return new_line
 
 
-def apply_and_update_ending_learning(lines, ch_state, target_label):
+def apply_and_update_ending_learning(lines, ch_state, target_label, *, learn=True):
+    if sum(len(line) for line in lines) >= 1000:
+        return lines  # Long article content is never cut by adaptive footer heuristics.
     learned_blocks = ch_state.setdefault("learned_endings", [])
     learned_inline = ch_state.setdefault("learned_inline_endings", [])
     ending_window = ch_state.setdefault("ending_window_20", [])
@@ -893,58 +919,59 @@ def apply_and_update_ending_learning(lines, ch_state, target_label):
     if not lines:
         return lines
 
-    standalone_candidates = []
-    if len(lines) >= 2:
-        cand_1 = normalize_for_compare(lines[-1])
-        if is_valid_learnable_ending(cand_1):
-            standalone_candidates.append(cand_1)
-    if len(lines) >= 3:
-        cand_2 = normalize_for_compare(lines[-2] + " " + lines[-1])
-        if is_valid_learnable_ending(cand_2) and len(cand_2.split()) <= 14:
-            standalone_candidates.append(cand_2)
+    if learn:
+        standalone_candidates = []
+        if len(lines) >= 2:
+            cand_1 = normalize_for_compare(lines[-1])
+            if is_valid_learnable_ending(cand_1):
+                standalone_candidates.append(cand_1)
+        if len(lines) >= 3:
+            cand_2 = normalize_for_compare(lines[-2] + " " + lines[-1])
+            if is_valid_learnable_ending(cand_2) and len(cand_2.split()) <= 14:
+                standalone_candidates.append(cand_2)
 
-    ending_window.append(standalone_candidates)
-    if len(ending_window) > ENDING_WINDOW_SIZE:
-        del ending_window[:-ENDING_WINDOW_SIZE]
+        ending_window.append(standalone_candidates)
+        if len(ending_window) > ENDING_WINDOW_SIZE:
+            del ending_window[:-ENDING_WINDOW_SIZE]
 
-    for cand in standalone_candidates:
-        if cand in learned_blocks:
-            continue
-        occurrences = sum(1 for item in ending_window if cand in item)
-        if occurrences >= ENDING_LEARN_THRESHOLD:
-            learned_blocks.append(cand)
-            print(f"  Learned permanent block ending (5/20) for {target_label}: {cand}")
+        for cand in standalone_candidates:
+            if cand in learned_blocks:
+                continue
+            occurrences = sum(1 for item in ending_window if cand in item)
+            if occurrences >= ENDING_LEARN_THRESHOLD:
+                learned_blocks.append(cand)
+                print(f"  Learned permanent block ending (5/20) for {target_label}: {cand}")
 
-    last_line_norm = normalize_for_compare(lines[-1])
-    last_lines_5.append(last_line_norm)
-    if len(last_lines_5) > CONSECUTIVE_INLINE_THRESHOLD:
-        del last_lines_5[:-CONSECUTIVE_INLINE_THRESHOLD]
+        last_line_norm = normalize_for_compare(lines[-1])
+        last_lines_5.append(last_line_norm)
+        if len(last_lines_5) > CONSECUTIVE_INLINE_THRESHOLD:
+            del last_lines_5[:-CONSECUTIVE_INLINE_THRESHOLD]
 
-    if len(last_lines_5) == CONSECUTIVE_INLINE_THRESHOLD:
-        common_suf = longest_common_word_suffix(last_lines_5)
-        if is_valid_learnable_ending(common_suf) and common_suf not in learned_inline:
-            if any(len(t.split()) > len(common_suf.split()) + 1 for t in last_lines_5):
-                learned_inline.append(common_suf)
-                print(f"  Learned permanent inline ending (5/5) for {target_label}: {common_suf}")
+        if len(last_lines_5) == CONSECUTIVE_INLINE_THRESHOLD:
+            common_suf = longest_common_word_suffix(last_lines_5)
+            if is_valid_learnable_ending(common_suf) and common_suf not in learned_inline:
+                if any(len(t.split()) > len(common_suf.split()) + 1 for t in last_lines_5):
+                    learned_inline.append(common_suf)
+                    print(f"  Learned permanent inline ending (5/5) for {target_label}: {common_suf}")
 
     changed = True
     while changed and len(lines) >= 2:
         changed = False
         if len(lines) >= 3:
             two_norm = normalize_for_compare(lines[-2] + " " + lines[-1])
-            if two_norm in learned_blocks:
+            if two_norm in learned_blocks and is_valid_learnable_ending(two_norm):
                 lines.pop()
                 lines.pop()
                 changed = True
                 continue
         one_norm = normalize_for_compare(lines[-1])
-        if one_norm in learned_blocks:
+        if one_norm in learned_blocks and is_valid_learnable_ending(one_norm):
             lines.pop()
             changed = True
 
     if lines and learned_inline:
         for suf in sorted(learned_inline, key=len, reverse=True):
-            if normalize_for_compare(lines[-1]).endswith(suf):
+            if is_valid_learnable_ending(suf) and normalize_for_compare(lines[-1]).endswith(suf):
                 trimmed = strip_inline_suffix_from_line(lines[-1], suf)
                 if trimmed and count_real_words(trimmed) >= 1:
                     lines[-1] = trimmed
@@ -1734,6 +1761,32 @@ def _finalize_pcm_to_phone_wav(combined_pcm, output_file, pre_filter, temp_files
     return os.path.exists(output_file) and os.path.getsize(output_file) > 0
 
 
+def validate_phone_wav(output_file, input_frames, speed):
+    """Reject malformed, short/truncated or empty telephone audio before publication."""
+    expected_seconds = input_frames / PCM_SAMPLE_RATE / speed
+    if expected_seconds <= 0:
+        raise RuntimeError("No input speech")
+    with wave.open(output_file, "rb") as result:
+        params = result.getparams()
+        if (params.nchannels, params.sampwidth, params.framerate) != (1, 2, 8000):
+            raise RuntimeError("Generated WAV has unexpected format")
+        remaining, actual = params.nframes, 0
+        while remaining:
+            buf = result.readframes(min(remaining, 65536))
+            if not buf:
+                break
+            actual += len(buf)
+            remaining -= len(buf) // 2
+        if actual != params.nframes * 2 or remaining != 0:
+            raise RuntimeError("Generated WAV payload is truncated")
+        duration = actual / 16000
+        if duration < max(0.1, expected_seconds * 0.95 - 0.5):
+            raise RuntimeError("Generated WAV duration is shorter than complete speech")
+        if duration > expected_seconds * 1.10 + 0.75:
+            raise RuntimeError("Generated WAV duration is longer than expected speech")
+    return duration
+
+
 def _render_original_phone_prose(prose, output_file, speed=SPEECH_SPEED):
     """Original 2026-12-22 audio path; unique temp names for existing parallel batch."""
     if not prose or count_real_words(prose) == 0:
@@ -1821,17 +1874,9 @@ def _render_original_phone_prose(prose, output_file, speed=SPEECH_SPEED):
             timeout=180,
         )
 
-        with wave.open(output_file, "rb") as result:
-            params = result.getparams()
-            if (
-                params.nchannels != 1
-                or params.sampwidth != 2
-                or params.framerate != 8000
-                or params.nframes < 800
-            ):
-                raise RuntimeError("Generated WAV is incomplete or has an unexpected format")
-
+        validate_phone_wav(output_file, len(combined_pcm), speed)
         soften_phone_audio(output_file)
+        validate_phone_wav(output_file, len(combined_pcm), speed)
         print(
             f"  Audio ready: {len(chunks)} chunks, {len(prose)} chars, {os.path.getsize(output_file)} bytes",
             flush=True,
@@ -1967,6 +2012,10 @@ def rollover_extension_safely(extension, ch_state):
         except Exception as e:
             print(f"  Batch delete warning on {extension}: {e}")
 
+    retained = get_yemot_dir_files(extension)
+    if retained is None or retained != to_keep:
+        print(f"  Rollover stopped: deletion or directory verification incomplete for {extension}.", flush=True)
+        return False  # Do not overwrite an occupied destination after a partial delete.
     new_slot = 0
     all_moved = True
     for old_num, old_name in to_keep:
@@ -1985,26 +2034,16 @@ def rollover_extension_safely(extension, ch_state):
                     pass
             if not moved:
                 all_moved = False
-                print(f"  WARNING: Move failed for {src} -> {dst}; keeping original file intact.")
+                print(f"  WARNING: Move failed for {src} -> {dst}; retaining remaining files intact.")
+                break
         new_slot += 1
 
     verify_files = get_yemot_dir_files(extension)
-    if verify_files is not None and all_moved:
-        stragglers = [f"ivr2:{extension}/{name}" for num, name in verify_files if num >= new_slot]
-        if stragglers:
-            for i in range(0, len(stragglers), 30):
-                try:
-                    yemot_file_action("delete", stragglers[i:i + 30])
-                except Exception as e:
-                    print(f"  Straggler delete warning on {extension}: {e}")
-            refreshed = get_yemot_dir_files(extension)
-            if refreshed is not None:
-                verify_files = refreshed
-
-    if verify_files is not None:
-        ch_state["next_file_num"] = (verify_files[-1][0] + 1) if verify_files else 0
-    else:
-        ch_state["next_file_num"] = (numbered[-1][0] + 1) if not all_moved else new_slot
+    expected = [(i, f"{i:03d}.{name.rsplit('.', 1)[-1]}") for i, (_, name) in enumerate(to_keep)]
+    if not all_moved or verify_files is None or verify_files != expected:
+        print(f"  Rollover stopped: exact retained-file sequence not confirmed for {extension}.", flush=True)
+        return False
+    ch_state["next_file_num"] = len(expected)
     print(f"  Rollover complete for {extension}. Next file slot: {ch_state['next_file_num']:03d}")
     return True
 
@@ -2041,7 +2080,7 @@ def _get_telegram_session():
     return sess
 
 
-def fetch_telegram_channel_html(channel_name, timeout=15):
+def fetch_telegram_channel_html(channel_name, timeout=15, *, before=None):
     """Fetch a single public Telegram channel HTML page using a thread-local session
     with one polite retry on transient network/5xx/429 errors."""
     sess = _get_telegram_session()
@@ -2049,7 +2088,7 @@ def fetch_telegram_channel_html(channel_name, timeout=15):
     last_err = None
     for attempt in range(2):
         try:
-            res = sess.get(url, timeout=timeout)
+            res = sess.get(url, params={"before": int(before)} if before is not None else None, timeout=timeout)
             if res.status_code == 200:
                 return 200, res.text, None
             if res.status_code in (429, 500, 502, 503, 504) and attempt == 0:
@@ -2105,6 +2144,163 @@ def _ensure_channel_state(state, state_key):
     })
 
 
+def _page_rows(html_text, channel_name):
+    soup = BeautifulSoup(html_text, "html.parser")
+    rows = {}
+    for wrap in soup.find_all("div", class_="tgme_widget_message_wrap"):
+        div = wrap.find("div", class_="tgme_widget_message")
+        post_id = parse_source_post(div.get("data-post"), channel_name) if div else None
+        if post_id is not None:
+            rows.setdefault(post_id, (post_id, wrap, wrap.find("div", class_="tgme_widget_message_text")))
+    return rows
+
+
+def _resume_next_history(ch_state):
+    """Move from the oldest proven slice to the next newer, previously seen range."""
+    ch_state.pop("history_before", None)
+    ch_state.pop("history_ready_high", None)
+    ch_state.pop("history_ready_before", None)
+    ch_state.pop("history_ready_floor", None)
+    ch_state.pop("history_ready_expected", None)
+    pending = ch_state.get("history_pending_upper", [])
+    if pending:
+        upper, floor, ids = pending.pop()
+        ch_state["history_ready_before"] = int(upper)
+        ch_state["history_ready_floor"] = int(floor)
+        ch_state["history_ready_expected"] = ids
+    if not pending:
+        ch_state.pop("history_pending_upper", None)
+
+
+def _clear_completed_history(ch_state):
+    high = ch_state.get("history_ready_high")
+    if high is not None and int(ch_state.get("last_post_id", 0)) >= int(high):
+        _resume_next_history(ch_state)
+        return True
+    return False
+
+
+def _history_batch(channel_name, ch_state, latest_html):
+    """Find older Telegram pages until the settled watermark is observed or crossed.
+
+    Each run is bounded. If a backlog exceeds the page budget, retain just the
+    next numeric cursor (no source text in the public Git repository), then
+    continue farther back on the next run. Do not publish a newer page until
+    the oldest unresolved range has been found. Resume a failed publication
+    from the exact upper cursor of its ready range.
+    """
+    last = int(ch_state.get("last_post_id", 0))
+    changed = _clear_completed_history(ch_state)
+    if (int(ch_state.get("history_missing_post_id", 0)) > last and
+            time.time() < float(ch_state.get("history_missing_retry_after", 0))):
+        return None, changed
+    bootstrap = last == 0
+    before = ch_state.get("history_before") or ch_state.get("history_ready_before")
+    if before is not None:
+        before = int(before)
+    upper = before
+    # A saved newer range was already traversed to its recorded lower cursor;
+    # after the strictly older range settles, that cursor is a proven boundary.
+    ready_floor = int(ch_state.get("history_ready_floor", 0)) if ch_state.get("history_before") is None else 0
+    expected = {int(n) for n in ch_state.get("history_ready_expected", []) if int(n) > last}
+    collected = {}
+    for page_i in range(MAX_HISTORY_PAGES_PER_RUN):
+        if before is None:
+            status, html_text, err = 200, latest_html, None
+        else:
+            status, html_text, err = fetch_telegram_channel_html(channel_name, before=before)
+        if status != 200 or not html_text or err:
+            print(f"  History page unavailable for {channel_name}; watermark retained.", flush=True)
+            return None, changed
+        page = _page_rows(html_text, channel_name)
+        # An empty/unknown response or nonprogressing cursor is not proof of history completeness.
+        if not page:
+            print(f"  No verifiable history rows for {channel_name}; watermark retained.", flush=True)
+            return None, changed
+        if before is not None:
+            page = {n: row for n, row in page.items() if n < before}
+            if not page:
+                print(f"  Non-progressing history page for {channel_name}; watermark retained.", flush=True)
+                return None, changed
+        if upper is None:
+            upper = max(page) + 1
+        if bootstrap:
+            # Keep the existing initial-five-text-post policy, but make the selected
+            # range durable so a failed first upload cannot age out of the next page.
+            selected = sorted(n for n, row in page.items() if row[2] is not None)[-INITIAL_FETCH:]
+            if not selected:
+                return [], changed
+            last = selected[0] - 1
+            ch_state["last_post_id"] = last
+            changed = True
+        for n, row in page.items():
+            if last < n < upper:
+                collected.setdefault(n, row)
+        if bootstrap or min(page) <= max(last, ready_floor):
+            # A fully traversed range may be settled oldest-to-newest.
+            if ch_state.pop("history_before", None) is not None:
+                changed = True
+            missing = expected - set(collected)
+            all_ids = sorted(expected | set(collected))
+            if all_ids:
+                high = all_ids[-1]
+                if (ch_state.get("history_ready_before") != upper or
+                        ch_state.get("history_ready_high") != high or
+                        ch_state.get("history_ready_expected") != all_ids):
+                    changed = True
+                ch_state["history_ready_before"] = upper
+                ch_state["history_ready_high"] = high
+                ch_state["history_ready_expected"] = all_ids
+                if missing:
+                    oldest_missing = min(missing)
+                    print(f"  Previously observed post #{oldest_missing} unavailable; newer items held for review.", flush=True)
+                    attempts = int(ch_state.get("history_missing_attempts", 0)) + 1
+                    ch_state["history_missing_post_id"] = oldest_missing
+                    ch_state["history_missing_attempts"] = attempts
+                    ch_state["history_missing_retry_after"] = time.time() + (900 if attempts < 5 else 3600)
+                    changed = True
+                    collected = {n: row for n, row in collected.items() if n < oldest_missing}
+                elif ch_state.pop("history_missing_post_id", None) is not None:
+                    ch_state.pop("history_missing_attempts", None)
+                    ch_state.pop("history_missing_retry_after", None)
+                    changed = True
+            elif ch_state.get("history_ready_before") or ch_state.get("history_pending_upper"):
+                # The boundary may land exactly on a page with no new content.
+                # Continue the saved newer ranges instead of repeatedly rescanning.
+                _resume_next_history(ch_state)
+                changed = True
+            return [collected[n] for n in sorted(collected)], changed
+        before = min(page)
+    # Retain the upper cursor of this discarded-but-known newer slice. It
+    # will be refetched in ascending chronology after the older range settles.
+    pending = ch_state.setdefault("history_pending_upper", [])
+    span = [upper, before, sorted(expected | set(collected))]
+    if not pending or pending[-1] != span:
+        pending.append(span)
+    # Extremely large catchups remain bounded in public state. Dropping only
+    # the farthest NEWER cursor does not advance the watermark; after the
+    # saved ranges settle the newest page is scanned again.
+    if len(pending) > 64:
+        del pending[:-64]
+    ch_state["history_before"] = before
+    ch_state.pop("history_ready_before", None)
+    ch_state.pop("history_ready_high", None)
+    ch_state.pop("history_ready_floor", None)
+    ch_state.pop("history_ready_expected", None)
+    print(f"  History backlog for {channel_name} continues before #{before}; no watermark advance.", flush=True)
+    return [], True
+
+
+def _retry_block(ch_state):
+    last = int(ch_state.get("last_post_id", 0))
+    failures = ch_state.get("tts_failures", {})
+    ids = [int(k) for k in failures if str(k).isdigit() and int(k) > last]
+    pending = ch_state.get("pending_publication")
+    if pending and int(pending["post_id"]) > last:
+        ids.append(int(pending["post_id"]))
+    return min(ids) if ids else None
+
+
 def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, prefetched=None):
     """Parse prefetched Telegram HTML and produce an ordered list of skip/upload actions
     without running TTS or Yemot I/O yet so all audio can be synthesized in parallel."""
@@ -2128,44 +2324,38 @@ def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, p
                 return None
             html_text = res.text
 
-        soup = BeautifulSoup(html_text, "html.parser")
-        wraps = soup.find_all("div", class_="tgme_widget_message_wrap")
-        if not wraps:
-            return None
-
-        posts = []
-        for w in wraps:
-            msg_div = w.find("div", class_="tgme_widget_message")
-            if not msg_div or not msg_div.get("data-post"):
-                continue
-            post_id = parse_source_post(msg_div["data-post"], channel_name)
-            if post_id is None:
-                continue
-            text_div = w.find("div", class_="tgme_widget_message_text")
-            if not text_div:
-                continue
-            posts.append((post_id, w, text_div))
-
-        if not posts:
-            return None
-
-        posts.sort(key=lambda x: x[0])
+        posts, history_changed = _history_batch(channel_name, ch_state, html_text)
+        if posts is None:
+            if not history_changed:
+                return None
+            posts = []
         last_post_id = ch_state.get("last_post_id", 0)
-        if last_post_id == 0:
-            new_posts = posts[-INITIAL_FETCH:]
-        else:
-            new_posts = [p for p in posts if p[0] > last_post_id and p[0] not in seen_ids]
-
-        if not new_posts:
-            return None
+        block = _retry_block(ch_state)
+        if block is not None:
+            # Do not advance across a failed/previously reserved source item even if
+            # its current preview is unavailable or has been removed.
+            if not any(p[0] == block for p in posts):
+                if posts and max(p[0] for p in posts) > block:
+                    print(f"  Unresolved post #{block} missing from history; newer items held.", flush=True)
+                    posts = [p for p in posts if p[0] < block]
+            else:
+                due = float(ch_state.get("tts_retry_after", {}).get(str(block), 0))
+                posts = [p for p in posts if p[0] < block or (p[0] == block and due <= time.time())]
+        new_posts = [p for p in posts if p[0] > last_post_id and p[0] not in seen_ids][:MAX_POSTS_PER_ROUTE_RUN]
 
         actions = []
         planned_ids = set()
-        learned_changed = False
+        learned_changed = history_changed
         for post_id, wrap_div, text_div in new_posts:
             if post_id in seen_ids or post_id <= last_post_id or post_id in planned_ids:
                 continue
             planned_ids.add(post_id)
+
+            if text_div is None:
+                # A valid source message without speech text was intentionally not
+                # uploaded before this patch; settle its ID without inventing audio.
+                actions.append(("skip", post_id, "no Telegram text"))
+                continue
 
             if has_inline_button(wrap_div):
                 actions.append(("skip", post_id, "inline Telegram button detected"))
@@ -2190,9 +2380,12 @@ def plan_channel_posts(channel_name, extension, state_key, state, acronyms_db, p
                 actions.append(("skip", post_id, None))
                 continue
 
-            lines = apply_and_update_ending_learning(lines, ch_state, target_label)
+            should_learn = post_id > int(ch_state.get("last_learning_post_id", 0))
+            lines = apply_and_update_ending_learning(lines, ch_state, target_label, learn=should_learn)
+            if should_learn:
+                ch_state["last_learning_post_id"] = post_id
+                learned_changed = True
             line_meta = line_meta[:len(lines)]
-            learned_changed = True
 
             if not lines or count_real_words(" ".join(lines)) < 2:
                 actions.append(("skip", post_id, None))
@@ -2257,6 +2450,9 @@ def execute_channel_plan(plan, state, audio_batch):
             break
         if kind == "skip":
             _, post_id, reason = action
+            if str(post_id) in tts_failures:
+                print(f"  Previously failed post #{post_id} is now filtered; held for review.", flush=True)
+                break
             if post_id in seen_ids or post_id <= ch_state.get("last_post_id", 0):
                 continue
             if reason:
@@ -2277,16 +2473,13 @@ def execute_channel_plan(plan, state, audio_batch):
                 break
             fails = tts_failures.get(str(post_id), 0) + 1
             tts_failures[str(post_id)] = fails
-            print(f"  TTS error on post #{post_id} (attempt {fails}/{MAX_TTS_RETRIES}): {tts_err}", flush=True)
-            if fails >= MAX_TTS_RETRIES:
-                print(f"  Skipping stuck post #{post_id} after {MAX_TTS_RETRIES} failures.", flush=True)
-                ch_state["last_post_id"] = post_id
-                seen_ids.add(post_id)
-                tts_failures.pop(str(post_id), None)
-                state_changed = True
-                continue
-            else:
-                break
+            delay = min(900, 60 * 2 ** min(fails - 1, 4))
+            ch_state.setdefault("tts_retry_after", {})[str(post_id)] = time.time() + delay
+            severity = "pending; review if persistent" if fails >= MAX_TTS_RETRIES else "pending retry"
+            print(f"  TTS error on post #{post_id} (attempt {fails}, {severity}): {tts_err}", flush=True)
+            # The exact source item stays pending; never advance its watermark.
+            state_changed = True
+            break
 
         if pending:
             next_num = int(pending["slot"])
@@ -2311,6 +2504,14 @@ def execute_channel_plan(plan, state, audio_batch):
             "sha256": _wav_digest(wav_path), "directory": directory, "attempt_epoch": time.time()}
         checkpoint_publication(state)  # No upload may start until durable claim.
         if upload_to_yemot(wav_path, extension, next_num):
+            ch_state["pending_publication"]["upload_acknowledged"] = True
+            # Provider success alone cannot prove that playback bytes are complete.
+            # The reserved exact WAV must match the stored file before settling.
+            if not _reserved_audio_matches(extension, ch_state["pending_publication"]):
+                print(f"  Upload acknowledged but exact WAV verification pending for post #{post_id}; reservation retained.", flush=True)
+                _note_verification_failure(state, ch_state["pending_publication"])
+                state_changed = True
+                break
             print(
                 f"  Uploaded {next_num:03d}.wav (post #{post_id}) [{engine_label}, {len(prose)} chars, "
                 f"{os.path.getsize(wav_path)} bytes]",
@@ -2324,7 +2525,7 @@ def execute_channel_plan(plan, state, audio_batch):
             break
 
     ch_state["seen_post_ids"] = sorted(seen_ids)[-50:]
-    return state_changed
+    return _clear_completed_history(ch_state) or state_changed
 
 
 def sync_channel(channel_name, extension, state_key, state, acronyms_db, prefetched=None):
@@ -2361,11 +2562,13 @@ def main():
     acronyms_db = load_or_build_acronyms()
     state = load_state()
     seen_routes = set()
+    blocked_routes = set()
     for channel, ext in CHANNEL_ENTRIES:
         key = f"{channel}__{ext.replace('/', '_')}" if channel in seen_routes else channel
         seen_routes.add(channel)
         if key in state and isinstance(state[key], dict) and state[key].get("pending_publication"):
-            _resolve_reservation(state, state[key], channel, ext)
+            if _resolve_reservation(state, state[key], channel, ext) == "blocked":
+                blocked_routes.add(key)
 
     # Phase 1: Prefetch all unique Telegram channel HTML pages in parallel
     fetched_pages = fetch_telegram_pages_parallel(
@@ -2384,6 +2587,8 @@ def main():
             state_key = channel
             seen_channel_names.add(channel)
 
+        if state_key in blocked_routes:
+            continue
         plan = plan_channel_posts(
             channel,
             ext,
