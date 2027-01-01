@@ -2144,12 +2144,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 75289,
-    "tts_retry_after": {},
-    "history_ready_before": 75290,
-    "history_ready_high": 75289,
-    "history_ready_expected": [
-      75289
-    ]
+    "tts_retry_after": {}
   },
   "madridismoISR": {
     "last_post_id": 47694,
