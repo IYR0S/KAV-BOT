@@ -8651,12 +8651,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 4754,
-    "tts_retry_after": {},
-    "history_ready_before": 4755,
-    "history_ready_high": 4754,
-    "history_ready_expected": [
-      4754
-    ]
+    "tts_retry_after": {}
   },
   "RoyGsystem": {
     "last_post_id": 3902,
@@ -8725,7 +8720,42 @@
     "history_ready_expected": [
       3903
     ],
-    "last_learning_post_id": 3903
+    "last_learning_post_id": 3903,
+    "pending_publication": {
+      "channel": "roygsystem",
+      "extension": "2/3/2/5",
+      "post_id": 3903,
+      "slot": 6,
+      "size": 62972,
+      "sha256": "d318b4bcb80405eed2dd6c414c091805031bc271ee9b9e5d229c7f23a1c7dae8",
+      "directory": [
+        [
+          0,
+          "000.wav"
+        ],
+        [
+          1,
+          "001.wav"
+        ],
+        [
+          2,
+          "002.wav"
+        ],
+        [
+          3,
+          "003.wav"
+        ],
+        [
+          4,
+          "004.wav"
+        ],
+        [
+          5,
+          "005.wav"
+        ]
+      ],
+      "attempt_epoch": 1798814192.8361537
+    }
   },
   "TGleaks_IL": {
     "last_post_id": 1910,
