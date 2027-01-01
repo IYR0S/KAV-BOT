@@ -2286,12 +2286,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 47690,
-    "tts_retry_after": {},
-    "history_ready_before": 47691,
-    "history_ready_high": 47690,
-    "history_ready_expected": [
-      47690
-    ]
+    "tts_retry_after": {}
   },
   "israelrealmadrid": {
     "last_post_id": 18964,
