@@ -2628,12 +2628,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 43749,
-    "tts_retry_after": {},
-    "history_ready_before": 43750,
-    "history_ready_high": 43749,
-    "history_ready_expected": [
-      43749
-    ]
+    "tts_retry_after": {}
   },
   "neto_sport": {
     "last_post_id": 46962,
