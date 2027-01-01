@@ -3823,12 +3823,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 125000,
-    "tts_retry_after": {},
-    "history_ready_before": 125001,
-    "history_ready_high": 125000,
-    "history_ready_expected": [
-      125000
-    ]
+    "tts_retry_after": {}
   },
   "bengoldfriend_n12": {
     "last_post_id": 6097,
