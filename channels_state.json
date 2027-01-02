@@ -8047,7 +8047,6 @@
       "the post הטיטאנים פונים נגד האנושות בסרט הבא בסדרת גודזילה x קונג first appeared on מגזין טכנולוגיה ובידור gadgety"
     ],
     "seen_post_ids": [
-      262866,
       262867,
       262869,
       262870,
@@ -8096,6 +8095,7 @@
       262914,
       262915,
       262916,
+      262917,
       262918
     ],
     "recent_fingerprints": [
@@ -8144,14 +8144,7 @@
       "תנור שבבים בחלל כרטיס מסך שנחשף מוקדם מדי ומחשב חלומות ב 5 000 דולר כך נראה 2 בינואר בארכיון הטכנולוגיה"
     ],
     "last_learning_post_id": 262918,
-    "tts_retry_after": {},
-    "history_ready_before": 262919,
-    "history_ready_high": 262918,
-    "history_ready_expected": [
-      262916,
-      262917,
-      262918
-    ]
+    "tts_retry_after": {}
   },
   "Y4PCfriends": {
     "last_post_id": 5553,
