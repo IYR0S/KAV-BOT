@@ -3792,12 +3792,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 6102,
-    "tts_retry_after": {},
-    "history_ready_before": 6103,
-    "history_ready_high": 6102,
-    "history_ready_expected": [
-      6102
-    ]
+    "tts_retry_after": {}
   },
   "NBAstatistics1": {
     "last_post_id": 8027,
@@ -8186,7 +8181,142 @@
     "history_ready_expected": [
       5554
     ],
-    "last_learning_post_id": 5554
+    "last_learning_post_id": 5554,
+    "pending_publication": {
+      "channel": "y4pcfriends",
+      "extension": "2/3/2/3",
+      "post_id": 5554,
+      "slot": 31,
+      "size": 676624,
+      "sha256": "747d109cbb0ed0469d75ad571443746e6438de31ba78b01a2e8142b638896fa1",
+      "directory": [
+        [
+          0,
+          "000.wav"
+        ],
+        [
+          1,
+          "001.wav"
+        ],
+        [
+          2,
+          "002.wav"
+        ],
+        [
+          3,
+          "003.wav"
+        ],
+        [
+          4,
+          "004.wav"
+        ],
+        [
+          5,
+          "005.wav"
+        ],
+        [
+          6,
+          "006.wav"
+        ],
+        [
+          7,
+          "007.wav"
+        ],
+        [
+          8,
+          "008.wav"
+        ],
+        [
+          9,
+          "009.wav"
+        ],
+        [
+          10,
+          "010.wav"
+        ],
+        [
+          11,
+          "011.wav"
+        ],
+        [
+          12,
+          "012.wav"
+        ],
+        [
+          13,
+          "013.wav"
+        ],
+        [
+          14,
+          "014.wav"
+        ],
+        [
+          15,
+          "015.wav"
+        ],
+        [
+          16,
+          "016.wav"
+        ],
+        [
+          17,
+          "017.wav"
+        ],
+        [
+          18,
+          "018.wav"
+        ],
+        [
+          19,
+          "019.wav"
+        ],
+        [
+          20,
+          "020.wav"
+        ],
+        [
+          21,
+          "021.wav"
+        ],
+        [
+          22,
+          "022.wav"
+        ],
+        [
+          23,
+          "023.wav"
+        ],
+        [
+          24,
+          "024.wav"
+        ],
+        [
+          25,
+          "025.wav"
+        ],
+        [
+          26,
+          "026.wav"
+        ],
+        [
+          27,
+          "027.wav"
+        ],
+        [
+          28,
+          "028.wav"
+        ],
+        [
+          29,
+          "029.wav"
+        ],
+        [
+          30,
+          "030.wav"
+        ]
+      ],
+      "attempt_epoch": 1798903292.2834094
+    }
   },
   "hitech_news_il": {
     "last_post_id": 4764,
