@@ -5135,12 +5135,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 44819,
-    "tts_retry_after": {},
-    "history_ready_before": 44820,
-    "history_ready_high": 44819,
-    "history_ready_expected": [
-      44819
-    ]
+    "tts_retry_after": {}
   },
   "Bidur": {
     "last_post_id": 10913,
