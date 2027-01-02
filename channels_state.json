@@ -5374,7 +5374,102 @@
     "history_ready_high": 2582,
     "history_ready_expected": [
       2582
-    ]
+    ],
+    "pending_publication": {
+      "channel": "checkpointheb",
+      "extension": "2/4/3",
+      "post_id": 2582,
+      "slot": 21,
+      "size": 770182,
+      "sha256": "a7506a44bab26a3fec1ba0c0433e9ef43ea681eba7cffa59b711c20987cf0d13",
+      "directory": [
+        [
+          0,
+          "000.wav"
+        ],
+        [
+          1,
+          "001.wav"
+        ],
+        [
+          2,
+          "002.wav"
+        ],
+        [
+          3,
+          "003.wav"
+        ],
+        [
+          4,
+          "004.wav"
+        ],
+        [
+          5,
+          "005.wav"
+        ],
+        [
+          6,
+          "006.wav"
+        ],
+        [
+          7,
+          "007.wav"
+        ],
+        [
+          8,
+          "008.wav"
+        ],
+        [
+          9,
+          "009.wav"
+        ],
+        [
+          10,
+          "010.wav"
+        ],
+        [
+          11,
+          "011.wav"
+        ],
+        [
+          12,
+          "012.wav"
+        ],
+        [
+          13,
+          "013.wav"
+        ],
+        [
+          14,
+          "014.wav"
+        ],
+        [
+          15,
+          "015.wav"
+        ],
+        [
+          16,
+          "016.wav"
+        ],
+        [
+          17,
+          "017.wav"
+        ],
+        [
+          18,
+          "018.wav"
+        ],
+        [
+          19,
+          "019.wav"
+        ],
+        [
+          20,
+          "020.wav"
+        ]
+      ],
+      "attempt_epoch": 1798876898.6744184
+    }
   },
   "N12_news_Israel": {
     "last_post_id": 54504,
@@ -6091,12 +6186,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 5127,
-    "tts_retry_after": {},
-    "history_ready_before": 5128,
-    "history_ready_high": 5127,
-    "history_ready_expected": [
-      5127
-    ]
+    "tts_retry_after": {}
   },
   "tzap1": {
     "last_post_id": 348047,
