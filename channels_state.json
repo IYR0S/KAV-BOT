@@ -6974,13 +6974,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 26232,
-    "tts_retry_after": {},
-    "history_ready_before": 26233,
-    "history_ready_high": 26232,
-    "history_ready_expected": [
-      26231,
-      26232
-    ]
+    "tts_retry_after": {}
   },
   "AI_tg_il": {
     "last_post_id": 2831,
