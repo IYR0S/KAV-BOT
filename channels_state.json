@@ -5265,8 +5265,8 @@
     "tts_retry_after": {}
   },
   "checkpointheb": {
-    "last_post_id": 2581,
-    "next_file_num": 21,
+    "last_post_id": 2582,
+    "next_file_num": 22,
     "seen_post_ids": [
       2546,
       2547,
@@ -5288,7 +5288,8 @@
       2570,
       2576,
       2578,
-      2581
+      2581,
+      2582
     ],
     "recent_fingerprints": [
       "באוסטין התקיים the giving grand prix רכבי ferrari lamborghini ועוד מכוניות אקסקלוסיביות קושטו באורות חגיגיים ונסעו במצעד דרך פארק cotaland ולאחר מכן עלו למסלול circuit of the americas את האירוע צילמו גם מהאוויר הצילומים נעשו ממסוק שהמארגנים כבר כינו המזחלת של סנטה כך קהילת הרכב ten סיימה את עונת 2026 שלה וגם הוסיפה מעשה טוב האורחים אספו מתנות עבור מטופלים במרכז רפואי לילדים",
@@ -5374,102 +5375,7 @@
     "history_ready_high": 2582,
     "history_ready_expected": [
       2582
-    ],
-    "pending_publication": {
-      "channel": "checkpointheb",
-      "extension": "2/4/3",
-      "post_id": 2582,
-      "slot": 21,
-      "size": 770182,
-      "sha256": "a7506a44bab26a3fec1ba0c0433e9ef43ea681eba7cffa59b711c20987cf0d13",
-      "directory": [
-        [
-          0,
-          "000.wav"
-        ],
-        [
-          1,
-          "001.wav"
-        ],
-        [
-          2,
-          "002.wav"
-        ],
-        [
-          3,
-          "003.wav"
-        ],
-        [
-          4,
-          "004.wav"
-        ],
-        [
-          5,
-          "005.wav"
-        ],
-        [
-          6,
-          "006.wav"
-        ],
-        [
-          7,
-          "007.wav"
-        ],
-        [
-          8,
-          "008.wav"
-        ],
-        [
-          9,
-          "009.wav"
-        ],
-        [
-          10,
-          "010.wav"
-        ],
-        [
-          11,
-          "011.wav"
-        ],
-        [
-          12,
-          "012.wav"
-        ],
-        [
-          13,
-          "013.wav"
-        ],
-        [
-          14,
-          "014.wav"
-        ],
-        [
-          15,
-          "015.wav"
-        ],
-        [
-          16,
-          "016.wav"
-        ],
-        [
-          17,
-          "017.wav"
-        ],
-        [
-          18,
-          "018.wav"
-        ],
-        [
-          19,
-          "019.wav"
-        ],
-        [
-          20,
-          "020.wav"
-        ]
-      ],
-      "attempt_epoch": 1798876898.6744184
-    }
+    ]
   },
   "N12_news_Israel": {
     "last_post_id": 54504,
