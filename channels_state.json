@@ -4754,12 +4754,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 2183,
-    "tts_retry_after": {},
-    "history_ready_before": 2184,
-    "history_ready_high": 2183,
-    "history_ready_expected": [
-      2183
-    ]
+    "tts_retry_after": {}
   },
   "pointsinthepaint": {
     "last_post_id": 6650,
