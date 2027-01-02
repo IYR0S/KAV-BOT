@@ -8414,15 +8414,7 @@
     ],
     "tts_failures": {},
     "last_learning_post_id": 283145,
-    "tts_retry_after": {},
-    "history_ready_before": 283146,
-    "history_ready_high": 283145,
-    "history_ready_expected": [
-      283142,
-      283143,
-      283144,
-      283145
-    ]
+    "tts_retry_after": {}
   },
   "SportiyaNews": {
     "last_post_id": 169513,
