@@ -6106,12 +6106,7 @@
     ],
     "pending_posts": [],
     "last_learning_post_id": 5120,
-    "tts_retry_after": {},
-    "history_ready_before": 5121,
-    "history_ready_high": 5120,
-    "history_ready_expected": [
-      5120
-    ]
+    "tts_retry_after": {}
   },
   "tzap1": {
     "last_post_id": 348047,
