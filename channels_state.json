@@ -1,7 +1,7 @@
 {
   "Moshepargod": {
     "last_post_id": 82797,
-    "next_file_num": 734,
+    "next_file_num": 200,
     "learned_endings": [
       "לעדכוני הפרגוד בטלגרם",
       "שלחו לנו תוכן ופרסום 053 562 9624",
@@ -6110,7 +6110,7 @@
   },
   "tzap1": {
     "last_post_id": 348047,
-    "next_file_num": 840,
+    "next_file_num": 200,
     "learned_endings": [
       "צאפ מגזין בטלגרם חדשות ועדכונים סביב השעון",
       "צילום איציק שאג צאפ מגזין בטלגרם חדשות ועדכונים סביב השעון",
@@ -6904,7 +6904,7 @@
   },
   "merega_lerega": {
     "last_post_id": 128212,
-    "next_file_num": 802,
+    "next_file_num": 200,
     "learned_endings": [
       "הכוחות תפסו את החשוד שמתחוקר בנקודה פרטי האירוע בבדיקה"
     ],
@@ -8913,16 +8913,11 @@
     ],
     "tts_failures": {},
     "last_learning_post_id": 282758,
-    "tts_retry_after": {},
-    "history_ready_before": 282759,
-    "history_ready_high": 282758,
-    "history_ready_expected": [
-      282758
-    ]
+    "tts_retry_after": {}
   },
   "SportiyaNews": {
     "last_post_id": 169258,
-    "next_file_num": 836,
+    "next_file_num": 200,
     "seen_post_ids": [
       169209,
       169210,
@@ -9043,7 +9038,7 @@
   },
   "SportiyaNews__2_2_0": {
     "last_post_id": 169258,
-    "next_file_num": 728,
+    "next_file_num": 200,
     "seen_post_ids": [
       169209,
       169210,
