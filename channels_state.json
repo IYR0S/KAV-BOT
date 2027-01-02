@@ -9065,13 +9065,7 @@
     ],
     "tts_failures": {},
     "last_learning_post_id": 169347,
-    "tts_retry_after": {},
-    "history_ready_before": 169348,
-    "history_ready_high": 169347,
-    "history_ready_expected": [
-      169346,
-      169347
-    ]
+    "tts_retry_after": {}
   },
   "__sync_health__": {
     "cooldown_until": 1798141886.5771475,
