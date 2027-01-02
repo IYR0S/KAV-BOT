@@ -8990,8 +8990,6 @@
     "last_post_id": 169331,
     "next_file_num": 224,
     "seen_post_ids": [
-      169280,
-      169281,
       169282,
       169283,
       169284,
@@ -9039,6 +9037,8 @@
       169326,
       169327,
       169328,
+      169329,
+      169330,
       169331
     ],
     "recent_fingerprints": [
@@ -9086,14 +9086,7 @@
     ],
     "tts_failures": {},
     "last_learning_post_id": 169331,
-    "tts_retry_after": {},
-    "history_ready_before": 169332,
-    "history_ready_high": 169331,
-    "history_ready_expected": [
-      169329,
-      169330,
-      169331
-    ]
+    "tts_retry_after": {}
   },
   "__sync_health__": {
     "cooldown_until": 1798141886.5771475,
