@@ -6966,12 +6966,7 @@
       "המתקן הגרעיני בפורדו הותקף הלילה"
     ],
     "last_learning_post_id": 128552,
-    "tts_retry_after": {},
-    "history_ready_before": 128553,
-    "history_ready_high": 128552,
-    "history_ready_expected": [
-      128552
-    ]
+    "tts_retry_after": {}
   },
   "la_masiafcb": {
     "last_post_id": 24222,
